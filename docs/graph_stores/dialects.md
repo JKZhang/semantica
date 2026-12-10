@@ -88,78 +88,96 @@ default), Neo4j takes Cypher and NebulaGraph takes nGQL and returns its SDK shap
 - Ordered, filtered JSON queries without supporting indexes, bounded portable
   traversal, and weak connected components can have different costs from raw
   engine-specific queries. Measure representative volumes and concurrency.
-- Multiple-call operations are **not** given Neo4j transaction semantics on
-  NebulaGraph. A policy or approval workflow can partially write if a later
-  statement fails; retry/reconcile deliberately. Logical edge identity is
-  distinct from a general database uniqueness constraint.
+- A sequence of independently committed calls is not a transaction. Combine
+  application-defined multi-call write workflows into a single managed
+  publication. Logical edge identity is not a general database uniqueness
+  constraint.
 - Arbitrary Cypher, APOC/GDS, Bolt semantics, native full-text behavior and
   cross-database distributed transactions are not part of the portable API.
 
 ## Publish a group of graph writes
 
-An append-only publication groups new nodes and logical links. Neo4j uses
-one native transaction; NebulaGraph persists the plan as pending before it
-writes anything, replays the same business keys and edge identities, and
-marks the plan published only after the writes succeed. It then retains
-the publication receipt and manifest digest, not a second copy of the payload. On NebulaGraph the
-managed read APIs, including portable queries, traversal and stats,
-exclude both pending nodes and pending edges. Existing graph records
-without a publication marker behave as before.
+The managed publication API can create nodes and links, merge or replace
+properties, remove relationships, detach-delete nodes, and combine those
+operations in a single write group. Neo4j uses a native transaction. The
+NebulaGraph 3.8 adapter stores intent durably, computes the complete next
+view without changing the base graph, then publishes it at one
+compare-and-swap point. Managed readers either see the old view or the
+entire new view. If the writer fails after publication, those readers still
+see the new view while recovery writes it back into the indexed graph.
 
 ```python
-from semantica.graph_store import GraphStore, NewLink, NewNode, NodeRef
+from semantica.graph_store import GraphStore, NewLink, NewNode, NodeChange, NodeRef
 
 with GraphStore.from_config("semantica.yaml") as graph:
     decision = NodeRef("Decision", "decision_id", "D-42")  # existing
     approval = NodeRef("ApprovalChain", "approval_id", "A-42")
-    graph.operations.publish_batch(
+    graph.operations.publish_changes(
         batch_id="approve-D-42-request-17",
         nodes=[NewNode(approval, {"approver": "Ada"})],
         links=[NewLink(decision, approval, "APPROVED_BY")],
+        node_changes=[NodeChange(decision, {"approval_status": "approved"})],
     )
 ```
 
-`DecisionRecorder` uses publication for decision + entity links,
-approval chains, exceptions, cross-system context, and grouped entity and
-precedent links. This does not include external provenance calls or
-updates to existing decisions, such as the policy application path that
-also changes `applied_at`. The batch API creates new graph facts or reuses
-compatible existing ones; it does not overwrite conflicting properties.
-A direct update or delete of an existing node is a separate operation.
+`NodeChange(ref)` removes the node and its incident edges by default. Use
+`detach=False` to reject deletion if edges exist, and
+`RelationshipChange(relationship_id)` to remove only an edge. A property
+dictionary changes attributes; `merge=False` replaces them. A
+`NodeChange(NodeRef(...), all_matches=True)` detaches all nodes matched by
+that property selector. Use `allow_upsert=True` to merge existing node and
+link properties declared in the same group, or keep the default create-only
+behavior to reject conflicting existing data. `publish_batch` remains the
+create-only shorthand.
 
-On NebulaGraph, a `GraphPublicationPending` exception includes
-`exc.batch_id`. It means publication was not confirmed, not that the
-graph write was rolled back. Keep the ID and reconcile that batch instead
-of calling a recorder method again and generating new event IDs. For
-custom batches, a caller may resubmit the exact same manifest under the
-same ID; a different manifest with that ID is rejected on NebulaGraph.
-The Neo4j path relies on the transaction and the logical keys in the
-manifest; it does not store NebulaGraph-style recovery IDs.
+Nebula applies the same publication mechanism to managed CRUD,
+`add_nodes`, `add_edges`, and combined graph import via `add_graph`. The
+built-in decision trace, policy application, policy revision, policy
+exceptions, approval chains, and context capture use one write group for
+each logical operation. Portable queries, statistics, traversal, and
+logical export read a stable managed view. For a custom, pure multi-read
+function, use `graph.operations.read_consistently(fn)`; the framework may
+repeat it if a writer commits during its execution.
 
-By default a connected NebulaGraph store checks for due batches every
-5 seconds; failed attempts become due again after 30 seconds. The journal
-survives process exit and a new store can resume it. In a short-lived
-deployment, schedule this command separately. To make one process the
-only poller, set `graph_db.nebula.publication_retry_interval: 0` on other
-processes.
+On NebulaGraph, `GraphPublicationPending` provides `exc.batch_id`. It means
+the attempt was not confirmed, not that data was rolled back. The batch may
+be awaiting publication or already visible and awaiting writeback. Reconcile
+the same ID instead of resubmitting a recorder request that would generate
+new IDs. Custom callers may resubmit the exact same manifest under the same
+batch ID. Neo4j does not maintain Nebula-style recovery receipts.
 
 ```sh
 semantica --config semantica.yaml store reconcile
 semantica --config semantica.yaml --json store reconcile --batch-id approve-D-42-request-17
 ```
 
-A forced retry can return `published`, `pending` or `missing` (the database
-has no durable record of that ID). If a batch stays pending, check whether
-its referenced nodes still exist and whether another writer has claimed
-the same business key with conflicting properties. Don’t run destructive
-maintenance concurrently with publications. This is a managed API
-visibility guarantee, not database-level rollback, snapshot isolation,
-or a visibility restriction for direct native queries. Raw nGQL can see
-staged data. Upgrade every reader and writer in a space before using
-publications, and retain the journal tag and its records. If
-`initialize_schema: false`, first provision the journal with a
-schema-capable Semantica connection; managed publication fails if the tag
-is unavailable.
+Reconciliation reports `published`, `pending`, `rejected`, or `missing`.
+A rejected plan did not publish. A connected store checks pending jobs every
+5 seconds by default; the recovered process resumes from persisted state.
+Set `graph_db.nebula.publication_retry_interval: 0` on processes that should
+not poll. For short-lived processes, schedule the reconciliation command
+separately.
+
+### NebulaGraph operating boundaries
+
+- The guarantee is for one managed graph space, not for direct nGQL, DDL,
+  writes performed by another client, or external provenance/vector stores.
+  Native queries can observe incomplete writeback, and native graph counts
+  can include tombstones. Separate direct SQL or nGQL scripts are not
+  wrapped in a transaction.
+- Retain the publication ledger, write lane and fence tokens. Deletes leave
+  a small physical tombstone so a stale process cannot re-create a deleted
+  record. Do not compact tombstones, alter indexes or run destructive graph
+  maintenance while managed writers are active.
+- Upgrade every reader and writer together. Reconcile outstanding legacy
+  append-only jobs before the first new write. For `initialize_schema: false`,
+  first initialize the ledger, write lane, and result tags with a
+  schema-capable Semantica connection.
+- Publications serialize writers per space and cap plan/after-image size
+  and steps; oversized operations fail before becoming visible. During
+  unfinished writeback, queries may use managed filtering rather than
+  native index pushdown. Measure workloads with representative concurrency,
+  indexed queries and cascade sizes; this is not Neo4j's native ACID model.
 
 ## Run the contract tests
 

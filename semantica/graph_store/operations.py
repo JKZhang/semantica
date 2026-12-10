@@ -3,6 +3,7 @@
 import hashlib
 import json
 from datetime import datetime, timezone
+from functools import wraps
 from numbers import Real
 
 from ..utils.exceptions import ProcessingError, ValidationError
@@ -49,6 +50,27 @@ def portable_operations(store):
     return None
 
 
+def consistent_business_read(method):
+    """Retry a pure business read against a single managed graph view."""
+
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        ops = portable_operations(self.graph_store)
+        if ops is None:
+            return method(self, *args, **kwargs)
+        return ops.read_consistently(lambda: method(self, *args, **kwargs))
+
+    return guarded
+
+
+def _consistent_operation(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        return self.read_consistently(lambda: method(self, *args, **kwargs))
+
+    return guarded
+
+
 class GraphOperations:
     """Structured graph operations; raw Cypher/nGQL stays in execute_query."""
 
@@ -74,6 +96,36 @@ class GraphOperations:
         batch_id = publication_id(batch_id)
         return self._driver.publish_batch(batch_id, build_manifest(nodes, links))
 
+    def publish_changes(
+        self,
+        *,
+        nodes=(),
+        links=(),
+        node_changes=(),
+        relationship_changes=(),
+        batch_id=None,
+        allow_upsert=False,
+    ):
+        """Atomically publish a validated group of managed graph mutations."""
+        from .mutation_plan import build_changes
+
+        if not self.supports_business_operations:
+            raise NotImplementedError("Graph publications require Neo4j or NebulaGraph")
+        manifest = build_changes(
+            nodes,
+            links,
+            node_changes,
+            relationship_changes,
+            allow_upsert=allow_upsert,
+        )
+        return self._driver.publish_changes(publication_id(batch_id), manifest)
+
+    def read_consistently(self, reader):
+        """Pin a single managed view across multiple read operations."""
+        if self._store.backend == "nebula":
+            return self._driver.read_consistently(reader)
+        return reader()
+
     def reconcile_publications(self, *, batch_id=None, limit=20):
         """Retry a pending batch or a bounded set of due Nebula publications."""
         if self._store.backend == "nebula":
@@ -83,6 +135,7 @@ class GraphOperations:
             )
         return {}
 
+    @_consistent_operation
     def find_nodes(
         self, label=None, equals=None, *, order_by=None, descending=False, limit=100
     ):
@@ -118,6 +171,7 @@ class GraphOperations:
             nodes = present + absent
         return nodes[:limit]
 
+    @_consistent_operation
     def node_by_key(self, label, key, value):
         """Resolve a business key, including old graphs not keyed by VID."""
         if self._store.backend == "nebula" and isinstance(value, (str, int)):
@@ -149,12 +203,7 @@ class GraphOperations:
         props = {"id": value, **properties, key: value}
         if self._store.backend == "neo4j":
             return self._driver.merge_node(label, key, value, props)
-        current = self.node_by_key(label, key, value)
-        if current:
-            return self._store.update_node(current["id"], props)
-        return self._driver.create_keyed_node(
-            [label], props, _node_vid(label, key, value), key
-        )
+        return self._driver.put_logical_node(label, key, value, props)
 
     def link(self, source, target, kind, *, properties=None, match=None):
         """Merge one logical edge; plain create still allows parallel edges."""
@@ -175,6 +224,7 @@ class GraphOperations:
             relationship_id, properties, merge=merge
         )
 
+    @_consistent_operation
     def related(self, node, kind=None, direction="both", *, limit=_ALL):
         """Return (neighbor, edge) pairs without relying on a query result shape."""
         edges = self._store.get_relationships(node["id"], kind, direction, limit=limit)
@@ -233,7 +283,15 @@ class GraphOperations:
             {"component": i, "nodes": nodes} for i, nodes in enumerate(groups.values())
         ]
 
-    def reachable(
+    def reachable(self, root, **options):
+        if self._store.backend == "nebula":
+            yield from self.read_consistently(
+                lambda: list(self._reachable(root, **options))
+            )
+        else:
+            yield from self._reachable(root, **options)
+
+    def _reachable(
         self, root, *, kinds=None, direction="both", depth=3, max_vertices=10000
     ):
         """Breadth-first search with deduplication and shortest hop counts."""
@@ -260,7 +318,15 @@ class GraphOperations:
                 break
             frontier = layer
 
-    def follow(self, root, *, kinds=None, direction="both", depth=3, max_paths=10000):
+    def follow(self, root, **options):
+        if self._store.backend == "nebula":
+            yield from self.read_consistently(
+                lambda: list(self._follow(root, **options))
+            )
+        else:
+            yield from self._follow(root, **options)
+
+    def _follow(self, root, *, kinds=None, direction="both", depth=3, max_paths=10000):
         """Enumerate bounded paths without repeating an edge in the same path."""
         depth = sanitize_limit(depth)
         if depth > 32:

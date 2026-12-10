@@ -158,12 +158,15 @@ from .methods import (
     update_node,
     update_relationship,
 )
+from .mutation_plan import NodeChange, RelationshipChange
 from .nebula_store import NebulaGraphStore
 from .neo4j_store import Neo4jDriver, Neo4jStore, Neo4jTransaction
 from .publication import GraphPublicationPending, NewLink, NewNode, NodeRef
 from .registry import MethodRegistry, method_registry
 
 __all__ = [
+    "NodeChange",
+    "RelationshipChange",
     "GraphPublicationPending",
     "NewLink",
     "NewNode",

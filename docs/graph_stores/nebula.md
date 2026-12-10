@@ -79,8 +79,10 @@ CREATE EDGE IF NOT EXISTS semantica_edge (kind string NOT NULL, props_json strin
   and uses `max_backfill` (default 100,000) and `build_timeout` (default connection
   timeout) as guardrails. Pause all writers and reconnect them afterwards so
   they discover and maintain the new fields.
-- Batches are not transactions. For conflicting updates or delete/edge-create
-  operations on the same ID, coordinate writers at the application level.
+- Managed graph write groups have all-or-nothing visibility, including
+  updates, deletes and imports. See [graph write publications](/graph_stores/dialects#publish-a-group-of-graph-writes)
+  for recovery, upgrade and native-query boundaries. nGQL itself does not
+  provide the framework's cross-statement visibility guarantee.
 
 ## Run the integration test
 

@@ -1035,13 +1035,6 @@ class GraphBuilder:
                 )
                 
                 store_start = time.time()
-                # Add nodes
-                node_count = self.graph_store.add_nodes(resolved_entities)
-                node_time = time.time() - store_start
-                self.logger.info("Added %d nodes (%.2fs)", node_count, node_time)
-                
-                # Prepare edges for add_edges (expects source_id, target_id, type)
-                edge_prep_start = time.time()
                 formatted_edges = []
                 for rel in all_relationships:
                     formatted_edges.append({
@@ -1050,13 +1043,15 @@ class GraphBuilder:
                         "type": rel.get("type", "RELATED_TO"),
                         "properties": rel.get("metadata", {})
                     })
-                edge_prep_time = time.time() - edge_prep_start
-                
-                edge_start = time.time()
-                edge_count = self.graph_store.add_edges(formatted_edges)
-                edge_time = time.time() - edge_start
+                # Compose the batch before publishing either nodes or edges.
+                from ..graph_store import GraphStore
+
+                if isinstance(self.graph_store, GraphStore) and getattr(self.graph_store, "backend", None) == "nebula":
+                    node_count, edge_count = self.graph_store.add_graph(resolved_entities, formatted_edges)
+                else:
+                    node_count = self.graph_store.add_nodes(resolved_entities)
+                    edge_count = self.graph_store.add_edges(formatted_edges)
                 total_store_time = time.time() - store_start
-                self.logger.info("Added %d edges (%.2fs)", edge_count, edge_time)
                 self.logger.info(
                     "GraphStore persistence complete in %.2fs — %d nodes, %d edges",
                     total_store_time, node_count, edge_count,
@@ -1424,8 +1419,16 @@ class GraphBuilder:
         store = store if store is not None else self.graph_store
         if store is None:
             raise ValueError("A connected graph store is required")
-        nodes = store.get_nodes(limit=max_nodes + 1)
-        edges = store.get_relationships(limit=max_edges + 1)
+        def collect():
+            return (
+                store.get_nodes(limit=max_nodes + 1),
+                store.get_relationships(limit=max_edges + 1),
+            )
+
+        if getattr(store, "backend", None) == "nebula":
+            nodes, edges = store.operations.read_consistently(collect)
+        else:
+            nodes, edges = collect()
         if len(nodes) > max_nodes or len(edges) > max_edges:
             raise ValueError("Graph export exceeds the configured node or edge budget")
         node_ids = {

@@ -65,6 +65,7 @@ from collections import deque
 import json
 
 from ..graph_store import GraphStore
+from ..graph_store.operations import consistent_business_read
 from ..graph_store.operations import portable_operations, timestamp_key
 from ..utils.helpers import classify_path_distance
 from ..utils.logging import get_logger
@@ -159,6 +160,7 @@ class CausalChainAnalyzer:
             d.metadata[field], timestamp_key(d.timestamp) if d.timestamp else 0, d.decision_id,
         ))
 
+    @consistent_business_read
     def get_causal_chain(
         self,
         decision_id: str,
@@ -254,6 +256,7 @@ class CausalChainAnalyzer:
             self.logger.error(f"Failed to get causal chain: {e}")
             raise
 
+    @consistent_business_read
     def trace_at_time(
         self,
         event_id: str,
@@ -305,6 +308,7 @@ class CausalChainAnalyzer:
 
         return []
     
+    @consistent_business_read
     def get_influenced_decisions(
         self,
         decision_id: str,
@@ -355,6 +359,7 @@ class CausalChainAnalyzer:
             self.logger.error(f"Failed to get influenced decisions: {e}")
             raise
     
+    @consistent_business_read
     def get_precedent_chain(
         self,
         decision_id: str,
@@ -407,6 +412,7 @@ class CausalChainAnalyzer:
             self.logger.error(f"Failed to get precedent chain: {e}")
             raise
     
+    @consistent_business_read
     def find_causal_loops(self, max_depth: int = 10) -> List[Dict[str, Any]]:
         """
         Find causal loops in decision graph.
@@ -462,6 +468,7 @@ class CausalChainAnalyzer:
             self.logger.error(f"Failed to find causal loops: {e}")
             raise
     
+    @consistent_business_read
     def get_causal_impact_score(self, decision_id: str) -> float:
         """
         Calculate causal impact score for a decision.
@@ -528,6 +535,7 @@ class CausalChainAnalyzer:
             return 0.0
         return min(total_score / weight_sum, 1.0)
     
+    @consistent_business_read
     def find_root_causes(self, decision_id: str, max_depth: int = 10) -> List[Decision]:
         """
         Find root cause decisions (upstream decisions with no further causes).
@@ -575,6 +583,7 @@ class CausalChainAnalyzer:
             self.logger.error(f"Failed to find root causes: {e}")
             raise
     
+    @consistent_business_read
     def analyze_causal_network(self, decision_ids: Optional[List[str]] = None) -> Dict[str, Any]:
         """
         Analyze causal network.

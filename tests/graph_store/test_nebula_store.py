@@ -167,7 +167,7 @@ def test_nebula_38_graphstore_lifecycle(nebula_config):
             store.create_relationship(first, "missing", "KNOWS")
         with pytest.raises(ValidationError, match="byte VID"):
             store.get_node("字" * 100)
-        with pytest.raises(ProcessingError, match="detach=False"):
+        with pytest.raises(ValidationError, match="detach=False"):
             store.delete_node("b", detach=False)
         assert store.delete_relationship(parallel["id"])
         assert not store.delete_relationship(parallel["id"])

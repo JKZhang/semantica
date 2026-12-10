@@ -794,7 +794,9 @@ class GraphStore:
         if language == "portable":
             from .portable_query import execute_portable_read
 
-            return execute_portable_read(self.operations, query, parameters or {})
+            return self.operations.read_consistently(
+                lambda: execute_portable_read(self.operations, query, parameters or {})
+            )
         if language != "native":
             raise ValidationError(f"Unsupported graph query language: {language!r}")
         return self._manager.query_engine.execute(query, parameters, **options)
@@ -902,31 +904,7 @@ class GraphStore:
         if not nodes:
             return 0
 
-        # Convert to GraphStore format (labels, properties)
-        graph_nodes = []
-        for node in nodes:
-            # Extract labels - support both 'labels' array and 'type' string
-            labels = node.get("labels")
-            if not labels:
-                node_type = node.get("type", "Entity")
-                labels = [node_type] if isinstance(node_type, str) else node_type
-            if isinstance(labels, str):
-                labels = [labels]
-
-            # Prepare properties
-            props = node.get("properties", {}).copy()
-
-            # Ensure ID is preserved
-            if "id" in node and "id" not in props:
-                props["id"] = node["id"]
-
-            # Ensure content/text is preserved
-            if "content" in node and "content" not in props:
-                props["content"] = node["content"]
-            if "text" in node and "text" not in props:
-                props["text"] = node["text"]
-
-            graph_nodes.append({"labels": labels, "properties": props})
+        graph_nodes = self._normalize_graph_nodes(nodes)
 
         # Use batch creation
         # Note: create_nodes expects dicts with 'labels' and 'properties'
@@ -953,6 +931,67 @@ class GraphStore:
             self._record_app_node_id(created)
         return len(result)
 
+    @staticmethod
+    def _normalize_graph_nodes(nodes):
+        # Convert to GraphStore format (labels, properties)
+        graph_nodes = []
+        for node in nodes:
+            # Extract labels - support both 'labels' array and 'type' string
+            labels = node.get("labels")
+            if not labels:
+                node_type = node.get("type", "Entity")
+                labels = [node_type] if isinstance(node_type, str) else node_type
+            if isinstance(labels, str):
+                labels = [labels]
+
+            # Prepare properties
+            props = node.get("properties", {}).copy()
+
+            # Ensure ID is preserved
+            if "id" in node and "id" not in props:
+                props["id"] = node["id"]
+
+            # Ensure content/text is preserved
+            if "content" in node and "content" not in props:
+                props["content"] = node["content"]
+            if "text" in node and "text" not in props:
+                props["text"] = node["text"]
+
+            graph_nodes.append({"labels": labels, "properties": props})
+
+        return graph_nodes
+
+    @staticmethod
+    def _normalize_graph_edges(edges, id_map):
+        records = []
+        for edge in edges:
+            src, dst = edge.get("source_id"), edge.get("target_id")
+            if src is None or dst is None:
+                raise ValidationError("Every graph batch relationship requires both endpoints")
+            props = dict(edge.get("properties", {}))
+            if "weight" in edge:
+                props["weight"] = edge["weight"]
+            records.append((id_map.get(src, src), id_map.get(dst, dst), edge.get("type", "RELATED_TO"), props))
+        return records
+
+    def add_graph(self, nodes, edges):
+        """Persist a logical graph import; Nebula publishes nodes and links together."""
+        if self.backend != "nebula":
+            return self.add_nodes(nodes), self.add_edges(edges)
+        normalized = self._normalize_graph_nodes(nodes)
+        # Explicit incoming IDs are the physical Nebula VIDs for raw batch nodes.
+        remap = dict(self._app_node_id_map)
+        for node in normalized:
+            app_id = node["properties"].get("id")
+            if app_id is not None:
+                remap[app_id] = app_id
+        created, linked = self._store_backend.add_graph(
+            normalized, self._normalize_graph_edges(edges, remap)
+        )
+        for item in created:
+            self._record_app_node_id(item)
+        return len(created), len(linked)
+
     def add_edges(self, edges: List[Dict[str, Any]], **options) -> int:
         """
         Add edges (Compatibility method).
@@ -968,6 +1007,10 @@ class GraphStore:
         Returns:
             Number of edges created
         """
+        if self.backend == "nebula":
+            records = self._normalize_graph_edges(edges, self._app_node_id_map)
+            return len(self._store_backend.create_relationships(records))
+
         count = 0
         for edge in edges:
             source_id = edge.get("source_id")
@@ -1053,8 +1096,7 @@ class GraphStore:
                 all_edges.extend(linked_edges)
 
             # Batch add
-            node_count = self.add_nodes(all_nodes)
-            edge_count = self.add_edges(all_edges)
+            node_count, edge_count = self.add_graph(all_nodes, all_edges)
 
             self.progress_tracker.stop_tracking(tracking_id, status="completed")
 
@@ -1111,8 +1153,7 @@ class GraphStore:
                     }
                 )
 
-        node_count = self.add_nodes(nodes)
-        edge_count = self.add_edges(edges)
+        node_count, edge_count = self.add_graph(nodes, edges)
 
         return {"statistics": {"node_count": node_count, "edge_count": edge_count}}
 

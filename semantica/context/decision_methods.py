@@ -10,7 +10,8 @@ import hashlib
 import json
 from typing import Any, Dict, List, Optional, Union
 
-from ..graph_store import GraphStore
+from ..graph_store import GraphStore, NewLink, NewNode, NodeRef
+from ..graph_store.operations import portable_operations
 from ..utils.logging import get_logger
 from .agent_context import AgentContext
 from .decision_models import Decision, Policy
@@ -70,11 +71,12 @@ def record_decision(
         entities = entities or []
         source_documents = []  # Could be enhanced to capture source docs
         
-        decision_id = recorder.record_decision(decision, entities, source_documents)
+        with recorder.atomic_graph_write():
+            decision_id = recorder.record_decision(decision, entities, source_documents)
         
-        # Capture cross-system context if provided
-        if cross_system_context:
-            recorder.capture_cross_system_context(decision_id, cross_system_context)
+            # Capture cross-system context if provided
+            if cross_system_context:
+                recorder.capture_cross_system_context(decision_id, cross_system_context)
         
         logger.info(f"Recorded decision: {decision_id}")
         return decision_id
@@ -278,104 +280,105 @@ def capture_decision_trace(
         approvals = _normalize_record_list(approvals)
         precedents = _normalize_precedents(precedents)
 
-        decision_id = recorder.record_decision(
-            decision=decision,
-            entities=entities,
-            source_documents=source_documents,
-        )
-
-        trace_events: List[Dict[str, Any]] = [
-            {
-                "event_type": "DECISION_RECORDED",
-                "payload": {
-                    "decision_id": decision_id,
-                    "category": decision.category,
-                    "outcome": decision.outcome,
-                    "confidence": decision.confidence,
-                    "decision_maker": decision.decision_maker,
-                    "entities": entities,
-                    "source_documents": source_documents,
-                },
-            }
-        ]
-
-        if cross_system_context:
-            recorder.capture_cross_system_context(decision_id, cross_system_context)
-            trace_events.append(
-                {
-                    "event_type": "CROSS_SYSTEM_CONTEXT_CAPTURED",
-                    "payload": {"systems": list(cross_system_context.keys())},
-                }
+        with recorder.atomic_graph_write():
+            decision_id = recorder.record_decision(
+                decision=decision,
+                entities=entities,
+                source_documents=source_documents,
             )
 
-        if policy_refs:
-            applied_policies = recorder.apply_policies(decision_id, policy_refs)
-            trace_events.append(
+            trace_events: List[Dict[str, Any]] = [
                 {
-                    "event_type": "POLICIES_APPLIED",
+                    "event_type": "DECISION_RECORDED",
                     "payload": {
-                        "policy_ids": [p.get("policy_id") for p in policy_refs],
-                        "applied_policies": applied_policies,
+                        "decision_id": decision_id,
+                        "category": decision.category,
+                        "outcome": decision.outcome,
+                        "confidence": decision.confidence,
+                        "decision_maker": decision.decision_maker,
+                        "entities": entities,
+                        "source_documents": source_documents,
                     },
                 }
-            )
-
-        if exceptions:
-            recorded_exception_ids: List[str] = []
-            for exception_data in exceptions:
-                exception_id = recorder.record_exception(
-                    decision_id=decision_id,
-                    policy_id=exception_data.get("policy_id", ""),
-                    reason=exception_data.get("reason", ""),
-                    approver=exception_data.get("approver", "system"),
-                    approval_method=exception_data.get("approval_method", "system"),
-                    justification=exception_data.get("justification", ""),
-                )
-                recorded_exception_ids.append(exception_id)
-            if recorded_exception_ids:
-                trace_events.append(
-                    {
-                        "event_type": "EXCEPTIONS_RECORDED",
-                        "payload": {"exception_ids": recorded_exception_ids},
-                    }
-                )
-
-        if approvals:
-            approvers = [a.get("approver", "system") for a in approvals]
-            methods = [a.get("approval_method", "system") for a in approvals]
-            contexts = [a.get("approval_context", "") for a in approvals]
-            if approvers:
-                recorder.record_approval_chain(
-                    decision_id=decision_id,
-                    approvers=approvers,
-                    methods=methods,
-                    contexts=contexts,
-                )
-                trace_events.append(
-                    {
-                        "event_type": "APPROVAL_CHAIN_RECORDED",
-                        "payload": {"approvers": approvers, "methods": methods},
-                    }
-                )
-
-        if precedents:
-            precedent_ids = [p.get("precedent_id", "") for p in precedents if p.get("precedent_id")]
-            relationship_types = [
-                p.get("relationship_type", "similar_scenario")
-                for p in precedents
-                if p.get("precedent_id")
             ]
-            if precedent_ids:
-                recorder.link_precedents(decision_id, precedent_ids, relationship_types)
+
+            if cross_system_context:
+                recorder.capture_cross_system_context(decision_id, cross_system_context)
                 trace_events.append(
                     {
-                        "event_type": "PRECEDENTS_LINKED",
-                        "payload": {"precedent_ids": precedent_ids},
+                        "event_type": "CROSS_SYSTEM_CONTEXT_CAPTURED",
+                        "payload": {"systems": list(cross_system_context.keys())},
                     }
                 )
 
-        if immutable_audit_log:
-            _append_immutable_trace_events(graph_store, decision_id, trace_events, logger)
+            if policy_refs:
+                applied_policies = recorder.apply_policies(decision_id, policy_refs)
+                trace_events.append(
+                    {
+                        "event_type": "POLICIES_APPLIED",
+                        "payload": {
+                            "policy_ids": [p.get("policy_id") for p in policy_refs],
+                            "applied_policies": applied_policies,
+                        },
+                    }
+                )
+
+            if exceptions:
+                recorded_exception_ids: List[str] = []
+                for exception_data in exceptions:
+                    exception_id = recorder.record_exception(
+                        decision_id=decision_id,
+                        policy_id=exception_data.get("policy_id", ""),
+                        reason=exception_data.get("reason", ""),
+                        approver=exception_data.get("approver", "system"),
+                        approval_method=exception_data.get("approval_method", "system"),
+                        justification=exception_data.get("justification", ""),
+                    )
+                    recorded_exception_ids.append(exception_id)
+                if recorded_exception_ids:
+                    trace_events.append(
+                        {
+                            "event_type": "EXCEPTIONS_RECORDED",
+                            "payload": {"exception_ids": recorded_exception_ids},
+                        }
+                    )
+
+            if approvals:
+                approvers = [a.get("approver", "system") for a in approvals]
+                methods = [a.get("approval_method", "system") for a in approvals]
+                contexts = [a.get("approval_context", "") for a in approvals]
+                if approvers:
+                    recorder.record_approval_chain(
+                        decision_id=decision_id,
+                        approvers=approvers,
+                        methods=methods,
+                        contexts=contexts,
+                    )
+                    trace_events.append(
+                        {
+                            "event_type": "APPROVAL_CHAIN_RECORDED",
+                            "payload": {"approvers": approvers, "methods": methods},
+                        }
+                    )
+
+            if precedents:
+                precedent_ids = [p.get("precedent_id", "") for p in precedents if p.get("precedent_id")]
+                relationship_types = [
+                    p.get("relationship_type", "similar_scenario")
+                    for p in precedents
+                    if p.get("precedent_id")
+                ]
+                if precedent_ids:
+                    recorder.link_precedents(decision_id, precedent_ids, relationship_types)
+                    trace_events.append(
+                        {
+                            "event_type": "PRECEDENTS_LINKED",
+                            "payload": {"precedent_ids": precedent_ids},
+                        }
+                    )
+
+            if immutable_audit_log:
+                _append_immutable_trace_events(graph_store, decision_id, trace_events, logger, recorder=recorder)
 
         logger.info(f"Captured decision trace for: {decision_id}")
         return decision_id
@@ -390,9 +393,48 @@ def _append_immutable_trace_events(
     decision_id: str,
     events: List[Dict[str, Any]],
     logger: Any,
+    recorder: Optional[DecisionRecorder] = None,
 ) -> None:
     """Append hash-chained trace events for immutable decision lineage."""
     if not events:
+        return
+
+    ops = portable_operations(graph_store)
+    if ops is not None:
+        latest = None
+        root = ops.node_by_key("Decision", "decision_id", decision_id)
+        if root is not None:
+            prior = [n["properties"] for n, _ in ops.related(root, "HAS_TRACE_EVENT", "out")]
+            latest = max(prior, key=lambda item: item["event_index"], default=None)
+        previous_id = latest["trace_id"] if latest else None
+        previous_hash = latest["event_hash"] if latest else ""
+        first = latest["event_index"] + 1 if latest else 1
+        decision = NodeRef("Decision", "decision_id", decision_id)
+        nodes, links = [], []
+        for index, event in enumerate(events, first):
+            kind = event.get("event_type", "TRACE_EVENT")
+            payload = json.dumps(event.get("payload", {}), sort_keys=True, default=str)
+            stamp = datetime.now().isoformat()
+            trace_id = f"{decision_id}:{index}"
+            digest = hashlib.sha256(
+                f"{decision_id}|{index}|{kind}|{stamp}|{payload}|{previous_hash}".encode()
+            ).hexdigest()
+            ref = NodeRef("DecisionTraceEvent", "trace_id", trace_id)
+            nodes.append(NewNode(ref, {
+                "decision_id": decision_id, "event_index": index, "event_type": kind,
+                "event_timestamp": stamp, "event_payload": payload,
+                "previous_hash": previous_hash, "event_hash": digest,
+            }, immutable=True))
+            links.append(NewLink(decision, ref, "HAS_TRACE_EVENT"))
+            if previous_id:
+                links.append(NewLink(
+                    NodeRef("DecisionTraceEvent", "trace_id", previous_id), ref, "NEXT_TRACE_EVENT"
+                ))
+            previous_id, previous_hash = trace_id, digest
+        if recorder is None:
+            ops.publish_changes(nodes=nodes, links=links)
+        else:
+            recorder._publish(ops, nodes=nodes, links=links)
         return
 
     previous_trace_id: Optional[str] = None

@@ -70,6 +70,7 @@ Production Use Cases:
     - Insurance: Claim decisions, underwriting processes
 """
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 import json
@@ -77,6 +78,7 @@ import uuid
 
 from ..embeddings import EmbeddingGenerator
 from ..graph_store import GraphStore
+from ..graph_store.mutation_plan import NodeChange
 from ..graph_store.operations import portable_operations, timestamp_key
 from ..graph_store.publication import NewLink, NewNode, NodeRef
 from ..provenance import ProvenanceManager
@@ -192,6 +194,7 @@ class DecisionRecorder:
             >>> recorder.record_decision(decision, entities=[], source_documents=[])
             >>> decision.metadata["eval_score"], decision.metadata["eval_passed"]
         """
+        self._write_group = None
         self.graph_store = graph_store
         self.embedding_generator = embedding_generator
         self.provenance_manager = provenance_manager
@@ -204,6 +207,40 @@ class DecisionRecorder:
         evaluate_and_enrich_decision(
             decision, self.evaluators, self.eval_config, self.logger
         )
+
+    @contextmanager
+    def atomic_graph_write(self):
+        """Compose multiple recorder calls into one durable publication.
+
+        Do not share this recorder instance between concurrent calls.
+        External provenance is outside the graph commit and runs afterward.
+        """
+        ops = portable_operations(self.graph_store)
+        if ops is None or self._write_group is not None:
+            yield
+            return
+        plan = {"nodes": [], "links": [], "node_changes": [], "allow_upsert": False}
+        after_commit = []
+        self._write_group = (plan, after_commit)
+        try:
+            yield
+            if plan["nodes"] or plan["links"] or plan["node_changes"]:
+                ops.publish_changes(**plan)
+        finally:
+            self._write_group = None
+        for decision, source_docs in after_commit:
+            self._track_decision_provenance(decision, source_docs)
+
+    def _publish(self, ops, *, nodes=(), links=(), node_changes=(), allow_upsert=False):
+        if self._write_group is None:
+            return ops.publish_changes(
+                nodes=nodes, links=links, node_changes=node_changes, allow_upsert=allow_upsert,
+            )
+        plan, _ = self._write_group
+        plan["nodes"].extend(nodes)
+        plan["links"].extend(links)
+        plan["node_changes"].extend(node_changes)
+        plan["allow_upsert"] |= allow_upsert
 
     def record_decision(
         self,
@@ -237,9 +274,9 @@ class DecisionRecorder:
             ops = portable_operations(self.graph_store)
             if ops is not None:
                 ref = NodeRef("Decision", "decision_id", decision.decision_id)
-                ops.publish_batch(
+                self._publish(ops,
                     nodes=[NewNode(ref, self._decision_properties(decision))],
-                    links=self._entity_links(ref, entities),
+                    links=self._entity_links(ref, entities), allow_upsert=True,
                 )
             else:
                 self._store_decision_node(decision)
@@ -247,7 +284,10 @@ class DecisionRecorder:
             
             # Track provenance
             if self.provenance_manager:
-                self._track_decision_provenance(decision, source_documents)
+                if self._write_group is None:
+                    self._track_decision_provenance(decision, source_documents)
+                else:
+                    self._write_group[1].append((decision, source_documents))
             
             self.logger.info(f"Recorded decision: {decision.decision_id} | Actor: {decision.decision_maker} | Timestamp: {decision.timestamp} | Outcome: {decision.outcome} | Category: {decision.category}")
             return decision.decision_id
@@ -260,6 +300,10 @@ class DecisionRecorder:
         return portable_operations(self.graph_store).node_by_key(label, key, value)
 
     def _portable_decision(self, decision_id):
+        if self._write_group is not None:
+            for node in self._write_group[0]["nodes"]:
+                if node.ref == NodeRef("Decision", "decision_id", decision_id):
+                    return {"labels": ["Decision"], "properties": node.properties}
         return self._portable_node("Decision", "decision_id", decision_id)
 
     def _portable_entity(self, entity_id):
@@ -299,7 +343,7 @@ class DecisionRecorder:
                 if self._portable_decision(decision_id):
                     links = self._entity_links(NodeRef("Decision", "decision_id", decision_id), entities)
                     if links:
-                        ops.publish_batch(links=links)
+                        self._publish(ops, links=links)
                 return
             if type(self.graph_store) is ContextGraph:
                 for entity_id in entities:
@@ -344,6 +388,47 @@ class DecisionRecorder:
         try:
             applied: List[Dict[str, str]] = []
 
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                decision = NodeRef("Decision", "decision_id", decision_id)
+                if not self._portable_decision(decision_id):
+                    return []
+                links = {}
+                for policy_ref in policy_ids:
+                    if isinstance(policy_ref, dict):
+                        policy_id = str(policy_ref.get("policy_id", ""))
+                        version = policy_ref.get("version")
+                    else:
+                        policy_id, version = str(policy_ref), None
+                    if not policy_id:
+                        continue
+                    where = {"policy_id": policy_id}
+                    if version is not None:
+                        where["version"] = str(version)
+                    policies = ops.find_nodes("Policy", where, limit=2**63-1)
+                    policies.sort(key=lambda node: (
+                        str(node["properties"].get("updated_at") or ""),
+                        str(node["properties"].get("version") or ""),
+                    ), reverse=True)
+                    if not policies:
+                        continue
+                    policy = policies[0]
+                    version = policy["properties"].get("version")
+                    ref = self._reference(policy, ("id", "policy_id"))
+                    properties = {"policy_id": policy_id}
+                    if version is not None:
+                        properties["policy_version"] = version
+                    links[ref] = NewLink(decision, ref, "APPLIED_POLICY", properties)
+                    applied.append({"policy_id": policy_id, "version": str(version or "")})
+                if links:
+                    self._publish(ops,
+                        links=links.values(), allow_upsert=True,
+                        node_changes=[NodeChange(
+                            decision, {"applied_at": int(datetime.now().timestamp() * 1000)}
+                        )],
+                    )
+                return applied
+
             for policy_ref in policy_ids:
                 if isinstance(policy_ref, dict):
                     policy_id = str(policy_ref.get("policy_id", ""))
@@ -357,30 +442,6 @@ class DecisionRecorder:
                     policy_version = None
 
                 if not policy_id:
-                    continue
-
-                ops = portable_operations(self.graph_store)
-                if ops is not None:
-                    decision = self._portable_decision(decision_id)
-                    where = {"policy_id": policy_id}
-                    if policy_version is not None:
-                        where["version"] = policy_version
-                    policies = ops.find_nodes("Policy", where, limit=2**63-1)
-                    policies.sort(key=lambda n: (
-                        str(n["properties"].get("updated_at") or ""),
-                        str(n["properties"].get("version") or ""),
-                    ), reverse=True)
-                    if decision and policies:
-                        policy = policies[0]
-                        version = policy["properties"].get("version")
-                        edge_props = {"policy_id": policy_id, "policy_version": version}
-                        ops.link(decision, policy, "APPLIED_POLICY", properties={
-                            k: v for k, v in edge_props.items() if v is not None
-                        })
-                        self.graph_store.update_node(
-                            decision["id"], {"applied_at": int(datetime.now().timestamp()*1000)}
-                        )
-                        applied.append({"policy_id": policy_id, "version": str(version or "")})
                     continue
 
                 # Resolve exactly one policy node:
@@ -476,7 +537,7 @@ class DecisionRecorder:
                 decision = NodeRef("Decision", "decision_id", decision_id)
                 policy = self._reference(policies[0], ("id", "policy_id"))
                 ref = NodeRef("Exception", "exception_id", exception.exception_id)
-                ops.publish_batch(
+                self._publish(ops,
                     nodes=[NewNode(ref, self._exception_properties(exception))],
                     links=[
                         NewLink(decision, ref, "GRANTED_EXCEPTION"),
@@ -542,7 +603,7 @@ class DecisionRecorder:
                     }))
                     links.append(NewLink(decision, ref, "CONTEXT_FROM"))
                 if nodes:
-                    ops.publish_batch(nodes=nodes, links=links)
+                    self._publish(ops, nodes=nodes, links=links)
                 return
 
             for system_name, context_data in system_inputs.items():
@@ -623,7 +684,7 @@ class DecisionRecorder:
                 })
             
             if nodes:
-                ops.publish_batch(nodes=nodes, links=links)
+                self._publish(ops, nodes=nodes, links=links)
             self.logger.info(f"Recorded approval chain with {len(approvers)} approvers")
             
         except Exception as e:
@@ -667,7 +728,7 @@ class DecisionRecorder:
                         if self._portable_decision(precedent_id)
                     ]
                     if links:
-                        ops.publish_batch(links=links)
+                        self._publish(ops, links=links)
                 return
 
             for precedent_id, relationship_type in zip(precedent_ids, relationship_types):

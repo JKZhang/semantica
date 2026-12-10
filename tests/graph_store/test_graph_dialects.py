@@ -380,39 +380,27 @@ def test_publication_failure_does_not_expose_an_approval_chain(
             {"timestamp": "2000-01-01", "approver": "already visible"},
         )
         driver = writer._store_backend
-        stage = driver._stage_publication_link
-        count = 0
+        transition = driver._transition
+        attempts = []
 
-        def fail_before_second_edge(*args):
-            nonlocal count
-            count += 1
-            if count == 2:
-                raise ProcessingError(
-                    "Injected failure after the first edge was stored"
-                )
-            return stage(*args)
+        def fail_after_planning(before, *, holder, phase, frame):
+            if phase == 1:
+                attempts.append(json.loads(frame))
+                raise ProcessingError("Injected failure before the commit marker")
+            return transition(before, holder=holder, phase=phase, frame=frame)
 
-        monkeypatch.setattr(driver, "_stage_publication_link", fail_before_second_edge)
+        monkeypatch.setattr(driver, "_transition", fail_after_planning)
         with pytest.raises(GraphPublicationPending) as error:
             DecisionRecorder(writer).record_approval_chain(
                 token, ["Ada", "Lin"], ["email", "system"], ["one", "two"]
             )
         batch_id = error.value.batch_id
-        assert count == 2
-        # Confirm there really are staged rows, not just an early abort.
-        raw = reader.execute_query(
-            "MATCH (n:semantica_node) RETURN id(n) AS vid, "
-            "n.semantica_node.props_json AS props"
-        )["records"]
-        pending = [
-            n["vid"]
-            for n in raw
-            if json.loads(n["props"]).get("approver") in {"Ada", "Lin"}
-        ]
-        assert len(pending) == 2
+        assert len(attempts) == 1
+        assert len(attempts[0]["nodes"]) == len(attempts[0]["edges"]) == 2
+        pending = list(attempts[0]["nodes"])
         assert reader.execute_query(
             "MATCH ()-[e:semantica_edge]->() RETURN count(e) AS total"
-        )["records"] == [{"total": 1}]
+        )["records"] == [{"total": 0}]
         assert all(reader.get_node(vid) is None for vid in pending)
         assert not reader.get_relationships(root["id"], "APPROVED_BY")
         assert reader.shortest_path(root["id"], pending[0]) is None
@@ -568,3 +556,321 @@ def test_publication_recovers_a_lost_completion_acknowledgment(
             token: "published"
         }
         assert graph.operations.node_by_key(ref.label, ref.key, ref.value)
+
+
+def test_mutable_batch_committed_view_survives_partial_materialization(
+    graph_config, monkeypatch
+):
+    from semantica.graph_store import (
+        GraphPublicationPending,
+        NodeChange,
+        RelationshipChange,
+    )
+    from semantica.utils.exceptions import ProcessingError
+
+    path, token = graph_config
+    if json.loads(path.read_text())["graph_db"]["dialect"] != "nebula":
+        pytest.skip("Nebula materialization fault injection")
+    config = json.loads(path.read_text())
+    config["graph_db"]["nebula"]["publication_retry_interval"] = 0
+    with GraphStore.from_config(config) as w, GraphStore.from_config(config) as r:
+        a = w.operations.put_node(
+            "Decision", "decision_id", "a-" + token, {"category": "before"}
+        )
+        b = w.operations.put_node(
+            "Decision", "decision_id", "b-" + token, {"category": "before"}
+        )
+        c = w.operations.put_node(
+            "Decision", "decision_id", "c-" + token, {"category": "before"}
+        )
+        ab = w.create_relationship(a["id"], b["id"], "ABOUT", {"weight": 1})
+        w.create_relationship(a["id"], c["id"], "ABOUT", {"weight": 1})
+        assert w.create_index("Decision", "category", build_timeout=35)
+        driver = w._store_backend
+        write = driver._materialize_change
+        touched = []
+
+        def fail_on_second_change(kind, key, change, owner):
+            if touched:
+                raise ProcessingError("Injected failure after one physical row")
+            touched.append(key)
+            return write(kind, key, change, owner)
+
+        monkeypatch.setattr(driver, "_materialize_change", fail_on_second_change)
+        with pytest.raises(GraphPublicationPending):
+            w.operations.publish_changes(
+                node_changes=[
+                    NodeChange(a["id"], {"category": "after"}),
+                    NodeChange(c["id"]),
+                ],
+                relationship_changes=[RelationshipChange(ab["id"], {"weight": 8})],
+                batch_id=token,
+            )
+        assert len(touched) == 1
+        assert r.get_node(a["id"])["properties"]["category"] == "after"
+        assert r.get_node(c["id"]) is None
+        assert r.get_stats()["node_count"] == 2
+        assert r.get_stats()["relationship_count"] == 1
+        assert r.query(
+            "MATCH (d:Decision {category:$c})-[r:ABOUT]->(e:Decision) "
+            "RETURN d.decision_id AS id, r.weight AS weight",
+            {"c": "after"},
+            language="portable",
+        ) == [{"id": "a-" + token, "weight": 8}]
+        assert r.shortest_path(a["id"], c["id"]) is None
+        # Unmanaged nGQL may still see old and new physical rows. The
+        # framework view must reflect the entire committed batch nonetheless.
+        rows = r.execute_query(
+            "MATCH ()-[e:semantica_edge]->() RETURN count(e) AS total"
+        )["records"]
+        assert rows == [{"total": 2}]
+
+    with GraphStore.from_config(config) as revived:
+        assert revived.operations.reconcile_publications(batch_id=token) == {
+            token: "published"
+        }
+        assert revived.get_node(a["id"])["properties"]["category"] == "after"
+        assert revived.get_node(c["id"]) is None
+        assert (
+            revived.get_relationships(b["id"], "ABOUT", "in")[0]["properties"]["weight"]
+            == 8
+        )
+        assert revived.get_stats()["relationship_count"] == 1
+        assert (
+            revived.operations.find_nodes("Decision", {"category": "after"}, limit=1)[
+                0
+            ]["id"]
+            == a["id"]
+        )
+
+
+def test_failed_bulk_import_leaves_existing_graph_unchanged(graph_config):
+    path, token = graph_config
+    if json.loads(path.read_text())["graph_db"]["dialect"] != "nebula":
+        pytest.skip("Nebula bulk import path")
+    with GraphStore.from_config(path) as graph:
+        a, b, missing = (prefix + token for prefix in ("a-", "b-", "missing-"))
+        graph.add_nodes([{"id": a, "type": "Entity", "properties": {"name": "old"}}])
+        with pytest.raises(ValidationError, match="endpoints must exist"):
+            graph.add_graph(
+                [
+                    {"id": a, "type": "Entity", "properties": {"name": "new"}},
+                    {"id": b, "type": "Entity"},
+                ],
+                [
+                    {"source_id": a, "target_id": b},
+                    {"source_id": b, "target_id": missing},
+                ],
+            )
+        assert graph.get_node(a)["properties"]["name"] == "old"
+        assert graph.get_node(b) is None
+        assert graph.get_relationships(a) == []
+        assert graph.add_graph(
+            [{"id": b, "type": "Entity"}], [{"source_id": a, "target_id": b}]
+        ) == (1, 1)
+
+
+def test_managed_policy_engine_preserves_versions_and_deletes_atomically(graph_config):
+    from semantica.context.decision_models import Policy
+    from semantica.context.policy_engine import PolicyEngine
+
+    path, token = graph_config
+    with GraphStore.from_config(path) as graph:
+        policy = Policy(
+            policy_id=token,
+            name="Stock rule",
+            description="Fixture",
+            category=token,
+            rules={"conditions": []},
+            version="1.0.0",
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+            metadata={"fixture": True},
+        )
+        engine = PolicyEngine(graph)
+        engine.add_policy(policy)
+        assert engine.get_policy(token).rules == {"conditions": []}
+        engine.update_policy(token, {"conditions": [], "v": 2}, "new version", "1.0.1")
+        assert [p.version for p in engine.get_policy_history(token)] == [
+            "1.0.0",
+            "1.0.1",
+        ]
+        assert [p.version for p in engine.get_applicable_policies(token)] == ["1.0.1"]
+        decision = graph.operations.put_node(
+            "Decision", "decision_id", "policy-" + token, {"fixture_id": token}
+        )
+        engine.record_policy_application("policy-" + token, token, "1.0.0")
+        assert graph.get_node(decision["id"])["properties"]["policy_applied_at"]
+        assert len(engine.get_affected_decisions(token, "1.0.0", "1.0.1")) == 1
+        exception_id = engine.record_exception("policy-" + token, token, "urgent")
+        exception = graph.operations.node_by_key(
+            "Exception", "exception_id", exception_id
+        )
+        assert graph.operations.related(exception, "OVERRIDDEN_POLICY", "out")
+        assert engine.delete_policy(token)
+        assert not engine.get_policy_history(token)
+        assert graph.operations.related(decision, "APPLIED_POLICY", "out") == []
+        assert graph.operations.related(exception, "OVERRIDDEN_POLICY", "out") == []
+        graph.delete_node(exception["id"])
+
+
+def test_stale_materializer_cannot_overwrite_newer_commit(graph_config, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    path, token = graph_config
+    cfg = json.loads(path.read_text())
+    if cfg["graph_db"]["dialect"] != "nebula":
+        pytest.skip("Nebula fencing test")
+    cfg["graph_db"]["nebula"]["publication_retry_interval"] = 0
+    with GraphStore.from_config(cfg) as first, GraphStore.from_config(cfg) as second:
+        node = first.create_node(["Entity"], {"id": token, "value": 0})
+        driver = first._store_backend
+        materialize = driver._materialize_change
+        entered, resume = Event(), Event()
+
+        def pause(*args):
+            entered.set()
+            assert resume.wait(15)
+            return materialize(*args)
+
+        monkeypatch.setattr(driver, "_materialize_change", pause)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            old = executor.submit(first.update_node, node["id"], {"value": 1})
+            try:
+                assert entered.wait(10)
+                assert second.get_node(node["id"])["properties"]["value"] == 1
+                assert (
+                    second.update_node(node["id"], {"value": 2})["properties"]["value"]
+                    == 2
+                )
+            finally:
+                resume.set()
+            assert old.result(timeout=15)["properties"]["value"] == 1
+        assert second.get_node(node["id"])["properties"]["value"] == 2
+
+
+def test_managed_multi_read_retries_across_commit_boundary(graph_config):
+    from semantica.graph_store import NodeChange
+
+    path, token = graph_config
+    if json.loads(path.read_text())["graph_db"]["dialect"] != "nebula":
+        pytest.skip("Nebula read epoch")
+    with GraphStore.from_config(path) as reader, GraphStore.from_config(path) as writer:
+        a, b = (prefix + token for prefix in ("a-", "b-"))
+        writer.create_nodes(
+            [
+                {"labels": ["Entity"], "properties": {"id": key, "prop": 0}}
+                for key in (a, b)
+            ]
+        )
+        starts = []
+
+        def read_group():
+            one = reader.get_node(a)["properties"]["prop"]
+            starts.append(one)
+            if len(starts) == 1:
+                writer.operations.publish_changes(
+                    node_changes=[
+                        NodeChange(a, {"prop": 1}),
+                        NodeChange(b, {"prop": 1}),
+                    ]
+                )
+            return one, reader.get_node(b)["properties"]["prop"]
+
+        assert reader.operations.read_consistently(read_group) == (1, 1)
+        assert starts == [0, 1]
+
+
+def test_decision_trace_is_one_graph_write_group(graph_config, monkeypatch):
+    from semantica.context.decision_methods import capture_decision_trace
+    from semantica.graph_store import GraphPublicationPending
+    from semantica.utils.exceptions import ProcessingError
+
+    path, token = graph_config
+    cfg = json.loads(path.read_text())
+    if cfg["graph_db"]["dialect"] != "nebula":
+        pytest.skip("Nebula trace fault injection")
+    cfg["graph_db"]["nebula"]["publication_retry_interval"] = 0
+    with GraphStore.from_config(cfg) as writer, GraphStore.from_config(cfg) as reader:
+        decision = Decision(
+            decision_id=token,
+            category="test",
+            scenario="group",
+            reasoning="why",
+            outcome="accept",
+            confidence=0.8,
+            timestamp=datetime.now(timezone.utc),
+            decision_maker="ops",
+        )
+        driver = writer._store_backend
+        transition = driver._transition
+
+        def fail_before_visible(before, *, holder, phase, frame):
+            if phase == 1:
+                assert (
+                    len(json.loads(frame)["nodes"]) == 6
+                )  # root, context, approval, three trace events
+                raise ProcessingError("Injected before full trace publish")
+            return transition(before, holder=holder, phase=phase, frame=frame)
+
+        monkeypatch.setattr(driver, "_transition", fail_before_visible)
+        with pytest.raises(GraphPublicationPending) as pending:
+            capture_decision_trace(
+                decision,
+                {"stock": {"found": True}},
+                graph_store=writer,
+                approvals=[{"approver": "Ada", "approval_method": "email"}],
+            )
+        assert reader.operations.node_by_key("Decision", "decision_id", token) is None
+        assert reader.operations.reconcile_publications(
+            batch_id=pending.value.batch_id
+        ) == {pending.value.batch_id: "published"}
+        root = reader.operations.node_by_key("Decision", "decision_id", token)
+        assert len(reader.operations.related(root, "APPROVED_BY", "out")) == 1
+        assert len(reader.operations.related(root, "CONTEXT_FROM", "out")) == 1
+        events = sorted(
+            (
+                node
+                for node, _ in reader.operations.related(root, "HAS_TRACE_EVENT", "out")
+            ),
+            key=lambda node: node["properties"]["event_index"],
+        )
+        assert len(events) == 3
+        for previous, current in zip(events, events[1:]):
+            assert (
+                previous["properties"]["event_hash"]
+                == current["properties"]["previous_hash"]
+            )
+            assert (
+                reader.operations.related(previous, "NEXT_TRACE_EVENT", "out")[0][0]
+                == current
+            )
+
+
+def test_upgrade_reconciles_legacy_manifest_before_v2_writes(graph_config):
+    from semantica.graph_store import NewNode, NodeRef
+    from semantica.graph_store.publication import build_manifest
+    from semantica.utils.exceptions import ProcessingError
+
+    path, token = graph_config
+    cfg = json.loads(path.read_text())
+    if cfg["graph_db"]["dialect"] != "nebula":
+        pytest.skip("Nebula legacy upgrade")
+    cfg["graph_db"]["nebula"]["publication_retry_interval"] = 0
+    ref = NodeRef("Entity", "id", "legacy-" + token)
+    nodes = [NewNode(ref, {"name": "legacy"})]
+    with GraphStore.from_config(cfg) as graph:
+        graph._store_backend._register_publication(token, build_manifest(nodes, ()))
+        with pytest.raises(ProcessingError, match="Reconcile legacy"):
+            graph.create_node(["Entity"], {"id": "blocked"})
+        assert graph.operations.reconcile_publications(batch_id=token) == {
+            token: "published"
+        }
+        assert graph.operations.publish_batch(nodes=nodes, batch_id=token) == token
+        legacy = graph.operations.node_by_key(ref.label, ref.key, ref.value)
+        assert legacy["properties"]["name"] == "legacy"
+        assert (
+            graph.update_node(legacy["id"], {"name": "updated"})["properties"]["name"]
+            == "updated"
+        )

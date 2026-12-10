@@ -639,7 +639,21 @@ class Neo4jStore:
         """Use one native transaction rather than staging records on Neo4j."""
         from .publication import read_manifest
 
-        nodes, links = read_manifest(manifest)
+        return self._publish_graph_changes(batch_id, *read_manifest(manifest))
+
+    def publish_changes(self, batch_id, manifest):
+        import json
+        from .mutation_plan import read_changes
+
+        payload = json.loads(manifest)
+        return self._publish_graph_changes(
+            batch_id, *read_changes(payload), upsert=payload["allow_upsert"]
+        )
+
+    def _publish_graph_changes(self, batch_id, nodes, links, patches=(), edge_patches=(), *, upsert=False):
+        from .publication import NodeRef
+
+        set_clause = "SET" if upsert else "ON CREATE SET"
 
         def compatible(actual, desired):
             return all(actual.get(k) == v for k, v in desired.items())
@@ -651,8 +665,9 @@ class Neo4jStore:
                 label = sanitize_identifier(ref.label, "label")
                 key = sanitize_identifier(ref.key, "business key")
                 props = {"id": ref.value, **node.properties, ref.key: ref.value}
+                node_set = "ON CREATE SET" if node.immutable else set_clause
                 row = tx.run(
-                    f"MERGE (n:{label} {{{key}: $value}}) ON CREATE SET n += $props "
+                    f"MERGE (n:{label} {{{key}: $value}}) {node_set} n += $props "
                     "RETURN elementId(n) AS eid, properties(n) AS props",
                     {"value": ref.value, "props": props},
                 ).single(strict=True)
@@ -684,12 +699,48 @@ class Neo4jStore:
                 pattern = " {" + ", ".join(identity) + "}" if identity else ""
                 row = tx.run(
                     "MATCH (a), (b) WHERE elementId(a) = $src AND elementId(b) = $dst "
-                    f"MERGE (a)-[r:{kind}{pattern}]->(b) ON CREATE SET r += $props "
+                    f"MERGE (a)-[r:{kind}{pattern}]->(b) {set_clause} r += $props "
                     "RETURN properties(r) AS props",
                     params,
                 ).single(strict=True)
                 if not compatible(row["props"], params["props"]):
                     raise ProcessingError("Publication cannot overwrite an existing relationship")
+            for change in patches:
+                ref = change.target
+                if change.all_matches:
+                    label = sanitize_identifier(ref.label, "label")
+                    key = sanitize_identifier(ref.key, "business key")
+                    mutation = "DETACH DELETE n" if change.detach else "DELETE n"
+                    record = tx.run(
+                        f"MATCH (n:{label} {{{key}:$value}}) {mutation} RETURN count(*) AS affected",
+                        {"value": ref.value},
+                    ).single(strict=True)
+                    if not record["affected"]:
+                        raise ValidationError("Graph delete selector matched no nodes")
+                    continue
+                if isinstance(ref, NodeRef):
+                    predicate, value = "elementId(n)", endpoint(ref)
+                else:
+                    predicate = "id(n)" if isinstance(ref, int) else "elementId(n)"
+                    value = ref
+                if change.properties is None:
+                    mutation = "DETACH DELETE n" if change.detach else "DELETE n"
+                else:
+                    mutation = "SET n += $props" if change.merge else "SET n = $props"
+                tx.run(
+                    f"MATCH (n) WHERE {predicate} = $value {mutation} RETURN 1 AS affected",
+                    {"value": value, "props": change.properties},
+                ).single(strict=True)
+            for change in edge_patches:
+                predicate = "id(r)" if isinstance(change.target, int) else "elementId(r)"
+                if change.properties is None:
+                    mutation = "DELETE r"
+                else:
+                    mutation = "SET r += $props" if change.merge else "SET r = $props"
+                tx.run(
+                    f"MATCH ()-[r]->() WHERE {predicate} = $value {mutation} RETURN 1 AS affected",
+                    {"value": change.target, "props": change.properties},
+                ).single(strict=True)
             return batch_id
 
         with self.get_session() as session:

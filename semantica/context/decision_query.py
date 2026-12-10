@@ -83,6 +83,7 @@ import numpy as np
 
 from ..embeddings import EmbeddingGenerator
 from ..graph_store import GraphStore
+from ..graph_store.operations import consistent_business_read
 from ..graph_store.operations import portable_operations, timestamp_key
 from ..graph_store.query_sanitize import sanitize_identifier
 from ..utils.logging import get_logger
@@ -449,6 +450,7 @@ class DecisionQuery:
         self.logger.info(f"Found {len(decisions)} precedents for scenario")
         return decisions[:limit]
     
+    @consistent_business_read
     def find_by_category(self, category: str, limit: int = 100) -> List[Decision]:
         """
         Filter decisions by category.
@@ -518,6 +520,7 @@ class DecisionQuery:
             self.logger.error(f"Failed to find decisions by category: {e}")
             raise
     
+    @consistent_business_read
     def find_by_entity(self, entity_id: str, limit: int = 100) -> List[Decision]:
         """
         Find decisions about specific entities.
@@ -594,6 +597,7 @@ class DecisionQuery:
             self.logger.error(f"Failed to find decisions by entity: {e}")
             raise
     
+    @consistent_business_read
     def find_by_time_range(
         self,
         start: datetime,
@@ -693,6 +697,7 @@ class DecisionQuery:
             self.logger.error(f"Failed to find decisions by time range: {e}")
             raise
     
+    @consistent_business_read
     def multi_hop_reasoning(
         self,
         start_entity: str,
@@ -811,6 +816,7 @@ class DecisionQuery:
             self.logger.error(f"Failed multi-hop reasoning: {e}")
             raise
     
+    @consistent_business_read
     def trace_decision_path(
         self,
         decision_id: str,
@@ -1288,6 +1294,7 @@ class DecisionQuery:
             return {"nodes": [], "max_depth": max_depth}
     
     # Advanced methods for comprehensive context graphs
+    @consistent_business_read
     def analyze_decision_influence(
         self, decision_id: str, max_depth: int = 3
     ) -> Dict[str, Any]:

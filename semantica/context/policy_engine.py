@@ -67,11 +67,13 @@ Production Use Cases:
     - Insurance: Underwriting policies, claim processing rules
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
+import json
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
-from ..graph_store import GraphStore
+from ..graph_store import GraphStore, NewLink, NewNode, NodeChange, NodeRef
+from ..graph_store.operations import portable_operations
 from ..utils.exceptions import ProcessingError
 from ..utils.logging import get_logger
 from .decision_models import Decision, Policy, PolicyException
@@ -96,6 +98,40 @@ class PolicyEngine:
         self.logger = get_logger(__name__)
         self._supports_cypher = hasattr(graph_store, "execute_query")
     
+    @staticmethod
+    def _new_policy_node(policy):
+        ref = NodeRef("Policy", "id", f"{policy.policy_id}:{policy.version}")
+        def utc(value):
+            value = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+            return value.astimezone(timezone.utc).isoformat()
+
+        return NewNode(ref, {
+            "policy_id": policy.policy_id, "name": policy.name,
+            "description": policy.description, "category": policy.category,
+            "version": policy.version, "created_at": utc(policy.created_at),
+            "updated_at": utc(policy.updated_at),
+            "rules": json.dumps(policy.rules), "metadata": json.dumps(policy.metadata or {}),
+        })
+
+    def _policy_nodes(self, where, *, descending=True):
+        return portable_operations(self.graph_store).find_nodes(
+            "Policy", where, order_by="updated_at", descending=descending, limit=2**63 - 1
+        )
+
+    @staticmethod
+    def _policy_ref(policy):
+        props = policy["properties"]
+        if props.get("id"):
+            return NodeRef("Policy", "id", props["id"])
+        return NodeRef("Policy", "policy_id", props["policy_id"])
+
+    def _policy_from_node(self, node):
+        data = dict(node["properties"])
+        for key in ("rules", "metadata"):
+            if isinstance(data.get(key), str):
+                data[key] = json.loads(data[key])
+        return self._dict_to_policy(data)
+
     def add_policy(self, policy: Policy) -> str:
         """
         Store policy with versioning.
@@ -107,6 +143,12 @@ class PolicyEngine:
             Policy ID
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                if self._policy_nodes({"policy_id": policy.policy_id}):
+                    raise ValueError("Policy with this ID already exists")
+                ops.publish_changes(nodes=[self._new_policy_node(policy)])
+                return policy.policy_id
             if self._supports_cypher:
                 # Check for duplicate policy ID
                 if policy.policy_id:
@@ -203,7 +245,7 @@ class PolicyEngine:
                 category=current_policy.category,
                 version=new_version,
                 created_at=current_policy.created_at,
-                updated_at=datetime.now(),
+                updated_at=datetime.now(timezone.utc),
                 metadata={
                     **current_policy.metadata,
                     "change_reason": change_reason,
@@ -211,6 +253,20 @@ class PolicyEngine:
                 }
             )
             
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                prior = self._policy_nodes({
+                    "policy_id": policy_id, "version": current_policy.version,
+                })
+                if len(prior) != 1:
+                    raise ValueError("Policy version missing or ambiguous")
+                node = self._new_policy_node(updated_policy)
+                ops.publish_changes(
+                    nodes=[node],
+                    links=[NewLink(self._policy_ref(prior[0]), node.ref, "VERSION_OF")],
+                )
+                return policy_id
+
             # Store new version
             self.add_policy(updated_policy)
             
@@ -258,6 +314,19 @@ class PolicyEngine:
             List of applicable policies (latest versions)
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                def latest():
+                    policies = []
+                    seen = set()
+                    for node in self._policy_nodes({"category": category}):
+                        policy = self._policy_from_node(node)
+                        if policy.policy_id not in seen and not ops.related(node, "VERSION_OF", "out"):
+                            seen.add(policy.policy_id)
+                            if self._policy_matches_entities(policy, entities):
+                                policies.append(policy)
+                    return policies
+                return ops.read_consistently(latest)
             if self._supports_cypher:
             # Get latest policies for category
                 query = """
@@ -432,6 +501,17 @@ class PolicyEngine:
             version: Policy version that was applied
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                policies = self._policy_nodes({"policy_id": policy_id, "version": version})
+                if len(policies) != 1:
+                    raise ValueError("Policy version missing or ambiguous")
+                decision = NodeRef("Decision", "decision_id", decision_id)
+                ops.publish_changes(
+                    links=[NewLink(decision, self._policy_ref(policies[0]), "APPLIED_POLICY")],
+                    node_changes=[NodeChange(decision, {"policy_applied_at": int(datetime.now().timestamp() * 1000)})],
+                )
+                return
             if self._supports_cypher:
                 query = """
                 MATCH (d:Decision {decision_id: $decision_id})
@@ -487,6 +567,25 @@ class PolicyEngine:
         try:
             exception_id = str(uuid.uuid4())
 
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                policies = self._policy_nodes({"policy_id": policy_id})
+                if not policies:
+                    raise ValueError("Policy missing for exception")
+                decision = NodeRef("Decision", "decision_id", decision_id)
+                ref = NodeRef("Exception", "exception_id", exception_id)
+                ops.publish_changes(
+                    nodes=[NewNode(ref, {
+                        "decision_id": decision_id, "policy_id": policy_id, "reason": reason,
+                        "approver": approver, "justification": justification,
+                        "created_at": datetime.now().isoformat(),
+                    })],
+                    links=[
+                        NewLink(decision, ref, "GRANTED_EXCEPTION"),
+                        NewLink(ref, self._policy_ref(policies[0]), "OVERRIDDEN_POLICY"),
+                    ],
+                )
+                return exception_id
             if self._supports_cypher:
                 query = """
                 CREATE (e:Exception {
@@ -556,6 +655,10 @@ class PolicyEngine:
             List of policy versions
         """
         try:
+            if portable_operations(self.graph_store) is not None:
+                return [self._policy_from_node(node) for node in self._policy_nodes(
+                    {"policy_id": policy_id}, descending=False,
+                )]
             if self._supports_cypher:
                 query = """
                 MATCH (p:Policy {policy_id: $policy_id})
@@ -624,6 +727,18 @@ class PolicyEngine:
             List of affected decisions with readable metadata
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                def affected():
+                    return [
+                        self._enrich_affected_decision(node["properties"])
+                        for policy in self._policy_nodes({
+                            "policy_id": policy_id, "version": from_version,
+                        })
+                        for node, _ in ops.related(policy, "APPLIED_POLICY", "in")
+                        if "Decision" in node["labels"]
+                    ]
+                return ops.read_consistently(affected)
             if self._supports_cypher:
                 query = """
                 MATCH (d:Decision)-[:APPLIED_POLICY]->(p:Policy {
@@ -810,6 +925,17 @@ class PolicyEngine:
             Policy object or None
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                where = {"policy_id": policy_id}
+                if version is not None:
+                    where["version"] = version
+                def find():
+                    for node in self._policy_nodes(where):
+                        if version is not None or not ops.related(node, "VERSION_OF", "out"):
+                            return self._policy_from_node(node)
+                    return None
+                return ops.read_consistently(find)
             if self._supports_cypher:
                 if version:
                     query = """
@@ -894,6 +1020,12 @@ class PolicyEngine:
     
     def delete_policy(self, policy_id: str) -> bool:
         """Delete a policy by ID. Raises ValueError if not found."""
+        ops = portable_operations(self.graph_store)
+        if ops is not None:
+            ops.publish_changes(node_changes=[NodeChange(
+                NodeRef("Policy", "policy_id", policy_id), all_matches=True,
+            )])
+            return True
         policy = self.get_policy(policy_id)
         if not policy:
             raise ValueError(f"Policy {policy_id} not found")

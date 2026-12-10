@@ -29,6 +29,7 @@ class NodeRef:
 class NewNode:
     ref: NodeRef
     properties: dict = field(default_factory=dict)
+    immutable: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,7 +112,14 @@ def build_manifest(nodes, links):
     manifest = _encode(
         {
             "version": 1,
-            "nodes": [asdict(node) for node in nodes],
+            "nodes": [
+                {
+                    key: value
+                    for key, value in asdict(node).items()
+                    if key != "immutable" or value
+                }
+                for node in nodes
+            ],
             "links": [asdict(link) for link in links],
         }
     )
@@ -125,7 +133,8 @@ def read_manifest(manifest):
     if payload["version"] != 1:
         raise ProcessingError("Unsupported graph publication manifest version")
     nodes = [
-        NewNode(NodeRef(**row["ref"]), row["properties"]) for row in payload["nodes"]
+        NewNode(NodeRef(**row["ref"]), row["properties"], row.get("immutable", False))
+        for row in payload["nodes"]
     ]
     links = [
         NewLink(
