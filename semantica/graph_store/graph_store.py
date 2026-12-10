@@ -392,6 +392,10 @@ class GraphAnalytics:
         Returns:
             List of nodes with centrality scores
         """
+        backend_centrality = getattr(type(self.backend), "degree_centrality", None)
+        if backend_centrality is not None:
+            return backend_centrality(self.backend, labels, rel_type, direction, **options)
+
         # Build query based on direction
         if labels:
             label_str = ":".join(sanitize_identifier(l, "label") for l in labels)
@@ -532,7 +536,7 @@ class GraphStore:
     Main graph store interface.
 
     Provides a unified interface for working with property graph databases,
-    supporting Neo4j and FalkorDB backends.
+    supporting Neo4j, FalkorDB, Neptune, Apache AGE, and NebulaGraph.
     """
 
     def __init__(
@@ -544,7 +548,7 @@ class GraphStore:
         Initialize graph store.
 
         Args:
-            backend: Backend type ("neo4j", "falkordb")
+            backend: Backend type (e.g. "neo4j" or "nebula")
             **config: Backend-specific configuration
         """
         self.logger = get_logger("graph_store")
@@ -595,6 +599,13 @@ class GraphStore:
             neptune_config = graph_store_config.get_neptune_config()
             neptune_config.update(self.config)
             self._store_backend = AmazonNeptuneStore(**neptune_config)
+
+        elif self.backend in ("nebula", "nebulagraph"):
+            from .nebula_store import NebulaGraphStore
+
+            nebula_config = graph_store_config.get_nebula_config()
+            nebula_config.update(self.config)
+            self._store_backend = NebulaGraphStore(**nebula_config)
 
         elif self.backend == "age" or self.backend == "apache_age":
             from .age_store import ApacheAgeStore
@@ -751,7 +762,7 @@ class GraphStore:
         parameters: Optional[Dict[str, Any]] = None,
         **options,
     ) -> Dict[str, Any]:
-        """Execute a Cypher query."""
+        """Execute a native query (Cypher or nGQL, depending on the backend)."""
         return self._manager.query_engine.execute(query, parameters, **options)
 
     # Analytics operations

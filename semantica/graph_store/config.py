@@ -140,6 +140,13 @@ class GraphStoreConfig:
             "AWS_ACCESS_KEY_ID": "neptune_access_key",
             "AWS_SECRET_ACCESS_KEY": "neptune_secret_key",
             "AWS_SESSION_TOKEN": "neptune_session_token",
+            # NebulaGraph settings
+            "GRAPH_STORE_NEBULA_HOST": "nebula_host",
+            "GRAPH_STORE_NEBULA_PORT": "nebula_port",
+            "GRAPH_STORE_NEBULA_USER": "nebula_user",
+            "GRAPH_STORE_NEBULA_PASSWORD": "nebula_password",
+            "GRAPH_STORE_NEBULA_SPACE": "nebula_space",
+            "GRAPH_STORE_NEBULA_INITIALIZE_SCHEMA": "nebula_initialize_schema",
             # Apache AGE settings
             "GRAPH_STORE_AGE_CONNECTION_STRING": "age_connection_string",
             "GRAPH_STORE_AGE_GRAPH_NAME": "age_graph_name",
@@ -155,6 +162,7 @@ class GraphStoreConfig:
                     "max_retries",
                     "falkordb_port",
                     "neptune_port",
+                    "nebula_port",
                 ]:
                     try:
                         self._config[config_key] = int(value)
@@ -166,6 +174,7 @@ class GraphStoreConfig:
                     "neo4j_encrypted",
                     "neptune_iam_auth",
                     "neptune_use_ssl",
+                    "nebula_initialize_schema",
                 ]:
                     self._config[config_key] = value.lower() in [
                         "true",
@@ -204,6 +213,13 @@ class GraphStoreConfig:
             "neptune_access_key": None,
             "neptune_secret_key": None,
             "neptune_session_token": None,
+            # NebulaGraph defaults
+            "nebula_host": "localhost",
+            "nebula_port": 9669,
+            "nebula_user": "root",
+            "nebula_password": None,
+            "nebula_space": "semantica",
+            "nebula_initialize_schema": True,
             # Apache AGE defaults
             "age_connection_string": "host=localhost dbname=agedb user=postgres password=postgres",
             "age_graph_name": "semantica",
@@ -322,6 +338,13 @@ class GraphStoreConfig:
             "secret_key": self._config.get("neptune_secret_key"),
             "session_token": self._config.get("neptune_session_token"),
         }
+
+    def get_nebula_config(self) -> Dict[str, Any]:
+        """Return NebulaGraph connection and schema settings."""
+        return {
+            name: self._config.get(f"nebula_{name}")
+            for name in ("host", "port", "user", "password", "space", "initialize_schema")
+        } | {"timeout": self._config.get("timeout")}
 
     def get_age_config(self) -> Dict[str, Any]:
         """

@@ -1,12 +1,12 @@
 ---
 title: "Graph Store Module"
-description: "Unified interface for Neo4j, FalkorDB, Apache AGE, and Amazon Neptune graph databases."
+description: "Unified interface for Neo4j, FalkorDB, Apache AGE, Amazon Neptune, and NebulaGraph databases."
 icon: "server"
 ---
 
 **`semantica.graph_store`** provides a **single unified API** for persisting and querying knowledge graphs in production graph databases:
 
-- Swap backends with a one-line change: Neo4j, FalkorDB, Apache AGE, Amazon Neptune
+- Swap backends with a one-line change: Neo4j, FalkorDB, Apache AGE, Amazon Neptune, [NebulaGraph 3.8](/graph_stores/nebula)
 - Parameterized Cypher execution with optional result caching via `QueryEngine`
 - Batch node and edge loading: faster than individual writes
 - `GraphAnalytics` for degree centrality, connected components, shortest path, neighbor traversal
@@ -22,13 +22,14 @@ icon: "server"
 | `GraphAnalytics` | `degree_centrality`, `connected_components`, `shortest_path`, `get_neighbors` |
 | `Neo4jStore` | Production workloads via Bolt: supports APOC and GDS plugins |
 | `ApacheAgeStore` | PostgreSQL + AGE extension: no separate graph server needed |
+| `NebulaGraphStore` | NebulaGraph 3.8: native nGQL and JSON-backed properties |
 | `AmazonNeptuneStore` | AWS Neptune: OpenCypher via Bolt protocol |
 | `FalkorDBStore` | Redis-based: sub-millisecond latency for real-time applications |
 
 
 ## What You Get
 
-- **GraphStore** — Unified API across Neo4j, FalkorDB, Apache AGE, Amazon Neptune
+- **GraphStore** — Unified API across Neo4j, FalkorDB, Apache AGE, Amazon Neptune, [NebulaGraph 3.8](/graph_stores/nebula)
   - Context manager support for automatic connection cleanup
   - `create_nodes()` for bulk loading: faster than individual calls
 - **QueryEngine** — Parameterized Cypher construction prevents injection attacks

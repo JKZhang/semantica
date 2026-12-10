@@ -158,6 +158,7 @@ from .methods import (
     update_node,
     update_relationship,
 )
+from .nebula_store import NebulaGraphStore
 from .neo4j_store import Neo4jDriver, Neo4jStore, Neo4jTransaction
 from .registry import MethodRegistry, method_registry
 
@@ -173,6 +174,8 @@ __all__ = [
     "Neo4jStore",
     "Neo4jDriver",
     "Neo4jTransaction",
+    # NebulaGraph
+    "NebulaGraphStore",
     # Apache AGE
     "ApacheAgeStore",
     # Amazon Neptune

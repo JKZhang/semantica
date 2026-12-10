@@ -1565,6 +1565,7 @@ pip install "semantica[llm-all]"            # All LLM provider clients
 pip install "semantica[graph-neo4j]"        # Neo4j graph store (LPG)
 pip install "semantica[graph-falkordb]"     # FalkorDB graph store (LPG)
 pip install "semantica[graph-apache-age]"   # Apache AGE graph store (LPG)
+pip install "semantica[graph-nebula]"       # NebulaGraph 3.8 graph store (LPG)
 pip install "semantica[graph-amazon-neptune]" # AWS Neptune graph store (LPG)
 pip install "semantica[tripletstore-oxigraph]" # Embedded in-memory/on-disk RDF store
 # RDF triple stores (Blazegraph, Apache Jena, Eclipse RDF4J) need no extra:
