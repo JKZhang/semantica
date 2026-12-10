@@ -38,7 +38,7 @@ from typing import Any, Dict, List, Optional, Union
 from ..utils.exceptions import ProcessingError, ValidationError
 from ..utils.logging import get_logger
 from ..utils.progress_tracker import get_progress_tracker
-from .query_sanitize import sanitize_identifier
+from .query_sanitize import sanitize_identifier, sanitize_limit
 
 # Optional Neo4j import
 try:
@@ -595,6 +595,85 @@ class Neo4jStore:
         except Exception as e:
             raise ProcessingError(f"Failed to get nodes: {str(e)}")
 
+    @staticmethod
+    def _node_record(record):
+        return {"id": record["id"], "labels": record["labels"], "properties": dict(record["n"])}
+
+    @staticmethod
+    def _edge_record(record):
+        return {
+            "id": record["id"], "type": record["type"],
+            "start_node_id": record["src"], "end_node_id": record["dst"],
+            "properties": dict(record["r"]),
+        }
+
+    def get_nodes_by_id(self, ids):
+        if not ids:
+            return {}
+        with self.get_session() as session:
+            rows = session.run(
+                "MATCH (n) WHERE id(n) IN $ids RETURN id(n) AS id, labels(n) AS labels, n",
+                {"ids": ids},
+            )
+            return {row["id"]: self._node_record(row) for row in rows}
+
+    def find_nodes_ordered(self, label, equals, order_by, descending, limit):
+        tag = ":" + sanitize_identifier(label, "label") if label else ""
+        key = sanitize_identifier(order_by, "order property")
+        params, conditions = {}, []
+        for i, (prop, value) in enumerate((equals or {}).items()):
+            prop = sanitize_identifier(prop, "property")
+            params[f"v{i}"] = value
+            conditions.append(f"n.{prop} = $v{i}")
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        order = "DESC" if descending else "ASC"
+        query = (
+            f"MATCH (n{tag}){where} "
+            "RETURN id(n) AS id, labels(n) AS labels, n "
+            f"ORDER BY n.{key} IS NULL ASC, n.{key} {order} LIMIT {sanitize_limit(limit)}"
+        )
+        with self.get_session() as session:
+            return [self._node_record(row) for row in session.run(query, params)]
+
+    def merge_node(self, label, key, value, properties):
+        tag = sanitize_identifier(label, "label")
+        prop = sanitize_identifier(key, "business key")
+        query = (
+            f"MERGE (n:{tag} {{{prop}: $value}}) SET n += $props "
+            "RETURN id(n) AS id, labels(n) AS labels, n"
+        )
+        with self.get_session() as session:
+            row = session.run(query, {"value": value, "props": properties}).single(strict=True)
+            return self._node_record(row)
+
+    def merge_relationship(self, src, dst, kind, properties, match):
+        kind = sanitize_identifier(kind, "relationship type")
+        entries, params = [], {"src": src, "dst": dst}
+        for i, (key, value) in enumerate(match.items()):
+            entries.append(f"{sanitize_identifier(key, 'relationship key')}: $k{i}")
+            params[f"k{i}"] = value
+        identity = " {" + ", ".join(entries) + "}" if entries else ""
+        params["props"] = {**properties, **match}
+        query = (
+            "MATCH (a), (b) WHERE id(a) = $src AND id(b) = $dst "
+            f"MERGE (a)-[r:{kind}{identity}]->(b) SET r += $props "
+            "RETURN id(r) AS id, type(r) AS type, id(a) AS src, id(b) AS dst, r"
+        )
+        with self.get_session() as session:
+            row = session.run(query, params).single(strict=True)
+            return self._edge_record(row)
+
+    def update_relationship(self, rel_id, properties, merge=True):
+        operator = "+=" if merge else "="
+        query = (
+            "MATCH (a)-[r]->(b) WHERE id(r) = $id "
+            f"SET r {operator} $props "
+            "RETURN id(r) AS id, type(r) AS type, id(a) AS src, id(b) AS dst, r"
+        )
+        with self.get_session() as session:
+            row = session.run(query, {"id": rel_id, "props": properties}).single()
+            return self._edge_record(row) if row else {}
+
     def update_node(
         self,
         node_id: int,
@@ -1026,6 +1105,11 @@ class Neo4jStore:
 
         except Exception as e:
             raise ProcessingError(f"Failed to find shortest path: {str(e)}")
+
+    def connected_components(self, labels=None, **options):
+        from .operations import GraphOperations
+
+        return GraphOperations.weak_components(self, labels, **options)
 
     def create_index(
         self,

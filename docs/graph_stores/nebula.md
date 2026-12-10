@@ -64,13 +64,21 @@ CREATE EDGE IF NOT EXISTS semantica_edge (kind string NOT NULL, props_json strin
   types per application label. The edge's logical relationship type is in
   `semantica_edge.kind`. Native `query()` / `execute_query()` take nGQL (not
   arbitrary Cypher) and return primitive Nebula SDK records.
-- The unified API supports node CRUD, batched node inserts, relationship
-  create/list/delete, directional neighbor lookup, bounded undirected shortest
-  path, degree centrality, and graph statistics. Neighbor lookup and shortest
-  path traverse by vertex ID; property/label filters and aggregate statistics
-  scan the managed graph. Per-property `create_index()` and
-  `connected_components()` are not supported. For native indexes, use nGQL
-  over explicitly typed schema fields, not keys inside the JSON fields.
+- The unified API supports node CRUD, batched node inserts, relationship CRUD,
+  directional neighbor lookup, bounded shortest paths, degree centrality,
+  bounded weak components and graph statistics. Use the [portable graph
+  dialect](/graph_stores/dialects) to reuse application code or a supported
+  Cypher-like read query across both backends.
+- The portable adapter can create equality indexes for these text properties:
+  `id`, `decision_id`, `entity_id`, `category`, `policy_id`, `version`,
+  `system_name`, `timestamp`, `updated_at` and `created_at`. The projection is
+  shared across logical labels; results are still filtered by label and actual
+  property value. For range or full-text indexes, use a native typed schema.
+- Build projected indexes only during a maintenance window, with a DDL-capable
+  account. The index build rewrites the managed tag values during the backfill
+  and uses `max_backfill` (default 100,000) and `build_timeout` (default connection
+  timeout) as guardrails. Pause all writers and reconnect them afterwards so
+  they discover and maintain the new fields.
 - Batches are not transactions. For conflicting updates or delete/edge-create
   operations on the same ID, coordinate writers at the application level.
 

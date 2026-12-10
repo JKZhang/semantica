@@ -49,6 +49,8 @@ icon: "server"
   - Cross-backend path traversal via the unified API
 
 
+For switching between Neo4j and NebulaGraph without changing application code, see [Graph database dialects](/graph_stores/dialects).
+
 ## Getting Started
 
 `GraphStore` wraps the backend of your choice behind a single API. Call `connect()` (or use it as a context manager) before running any queries:

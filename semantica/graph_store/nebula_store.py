@@ -1,5 +1,6 @@
 """NebulaGraph 3.8 storage adapter for the Semantica property graph."""
 
+import hashlib
 import json
 import re
 import secrets
@@ -15,6 +16,28 @@ _NODE = "semantica_node"
 _EDGE = "semantica_edge"
 _DIRECTIONS = {"out": "", "in": " REVERSELY", "both": " BIDIRECT"}
 _BATCH_SIZE = 200
+_TEXT_FIELDS = {
+    "id",
+    "decision_id",
+    "entity_id",
+    "category",
+    "policy_id",
+    "version",
+    "system_name",
+    "timestamp",
+    "updated_at",
+    "created_at",
+}
+_PROJECTIONS = {field: f"sg_text_{field}" for field in _TEXT_FIELDS}
+_INDEX_NAMES = {field: f"sg_lookup_{field}" for field in _TEXT_FIELDS}
+
+
+def _index_value(value):
+    return (
+        hashlib.sha256(value.encode("utf-8")).hexdigest()
+        if isinstance(value, str)
+        else None
+    )
 
 
 def _json(value):
@@ -92,6 +115,8 @@ class NebulaGraphStore:
         self._pool = None
         self._session = None
         self._vid_size = None
+        self._projections = set()
+        self._indexes = set()
         self._lock = RLock()
 
     @staticmethod
@@ -160,6 +185,7 @@ class NebulaGraphStore:
                         "(kind string NOT NULL, props_json string NOT NULL)"
                     )
                 self._wait_for_schema()
+                self._discover_projections()
             except Exception as exc:
                 self.close()
                 if isinstance(exc, (ConfigurationError, ProcessingError)):
@@ -212,6 +238,24 @@ class NebulaGraphStore:
                     sleep(min(0.5, max(0, deadline - monotonic())))
                 else:
                     break
+
+    def _index_status(self):
+        return {
+            row["Name"]: row["Index Status"]
+            for row in self._query("SHOW TAG INDEX STATUS")
+        }
+
+    def _discover_projections(self):
+        names = {row["Field"] for row in self._query(f"DESCRIBE TAG {_NODE}")}
+        self._projections = {f for f, col in _PROJECTIONS.items() if col in names}
+        if not self._projections:
+            self._indexes = set()
+            return
+        # Do not rely on a just-created index until its legacy rows are rebuilt.
+        states = self._index_status()
+        self._indexes = {
+            f for f in self._projections if states.get(_INDEX_NAMES[f]) == "FINISHED"
+        }
 
     def close(self):
         with self._lock:
@@ -297,25 +341,52 @@ class NebulaGraphStore:
             [{"labels": labels, "properties": properties}], **options
         )[0]
 
+    def create_keyed_node(self, labels, properties, vid, key):
+        with self._lock:
+            existing = self.get_node(vid)
+            if existing is not None:
+                if labels[0] not in existing["labels"] or (
+                    existing["properties"].get(key) != properties[key]
+                ):
+                    raise ProcessingError("NebulaGraph application key collision")
+                return self.update_node(vid, properties)
+            return self._insert_nodes(
+                [{"labels": labels, "properties": properties}], [vid]
+            )[0]
+
     def create_nodes(self, nodes, **options):
+        return self._insert_nodes(nodes)
+
+    def _insert_nodes(self, nodes, vids=None):
         prepared = []
-        for node in nodes:
+        for index, node in enumerate(nodes):
             labels = node.get("labels", [])
             labels = [labels] if isinstance(labels, str) else list(labels)
             if not all(isinstance(label, str) for label in labels):
                 raise ValidationError("NebulaGraph labels must be strings")
             props = dict(node.get("properties", {}))
-            node_id = props.get("id")
+            node_id = vids[index] if vids is not None else props.get("id")
             vid = self._vid(uuid4().hex if node_id is None else node_id)
             prepared.append((vid, _json(labels), _json(props)))
+        fields = sorted(self._projections)
+        columns = ", ".join(
+            ["labels_json", "props_json", *(_PROJECTIONS[f] for f in fields)]
+        )
         for batch in _chunks(prepared):
             values, params = [], {}
             for i, (vid, labels, props) in enumerate(batch):
-                values.append(f"{self._ref(vid)}:($l{i},$p{i})")
-                params.update({f"l{i}": labels, f"p{i}": props})
+                keys = [f"l{i}", f"p{i}"]
+                params.update({keys[0]: labels, keys[1]: props})
+                if fields:
+                    values_dict = json.loads(props)
+                    for j, field in enumerate(fields):
+                        key = f"x{i}_{j}"
+                        params[key] = _index_value(values_dict.get(field))
+                        keys.append(key)
+                refs = ",".join(f"${key}" for key in keys)
+                values.append(f"{self._ref(vid)}:({refs})")
             self._query(
-                f"INSERT VERTEX {_NODE}(labels_json, props_json) VALUES "
-                + ",".join(values),
+                f"INSERT VERTEX {_NODE}({columns}) VALUES " + ",".join(values),
                 params,
             )
         return [
@@ -361,16 +432,72 @@ class NebulaGraphStore:
                 break
         return matches
 
+    def find_nodes_native(self, label, equals, order_by, descending, limit):
+        """Filter/sort known text fields server-side without changing legacy storage.
+
+        Other fields keep the generic Python fallback (JSON arrays/maps aren't
+        fully supported by the 3.8 json_extract function).
+        """
+        if (order_by and order_by not in _TEXT_FIELDS) or any(
+            key not in _TEXT_FIELDS or not isinstance(value, str)
+            for key, value in (equals or {}).items()
+        ):
+            return None
+        params, where = {}, []
+        if label is not None:
+            # JSON strings only match when bounded by the serialized array's
+            # delimiters. A substring inside an escaped label is not a match.
+            labels = f"n.{_NODE}.labels_json"
+            quoted = _json(label)
+            for index, marker in enumerate(
+                [f"[{quoted}, ", f"[{quoted}]", f", {quoted}, ", f", {quoted}]"]
+            ):
+                params[f"l{index}"] = marker
+            where.append(
+                f"({labels} STARTS WITH $l0 OR {labels} == $l1 OR "
+                f"{labels} CONTAINS $l2 OR {labels} ENDS WITH $l3)"
+            )
+        for i, (key, value) in enumerate((equals or {}).items()):
+            if key in self._indexes:
+                params[f"hash{i}"] = _index_value(value)
+                where.append(f"n.{_NODE}.{_PROJECTIONS[key]} == $hash{i}")
+        query = f"MATCH (n:{_NODE})"
+        if where:
+            query += " WHERE " + " AND ".join(where)
+        if equals or order_by:
+            query += f" WITH n, json_extract(n.{_NODE}.props_json) AS p"
+            filters = []
+            for index, (key, value) in enumerate((equals or {}).items()):
+                params.update({f"k{index}": key, f"v{index}": value})
+                filters.append(f"p[$k{index}] == $v{index}")
+            if filters:
+                query += " WHERE " + " AND ".join(filters)
+        query += " RETURN n"
+        if order_by:
+            params["order_key"] = order_by
+            sort_direction = "DESC" if descending else "ASC"
+            query += (
+                ", p[$order_key] AS sort_key, p[$order_key] IS NULL AS missing "
+                f"ORDER BY missing ASC, sort_key {sort_direction}"
+            )
+        query += f" LIMIT {sanitize_limit(limit)}"
+        return [self._node(row["n"]) for row in self._query(query, params)]
+
     def update_node(self, node_id, properties, merge=True, **options):
         with self._lock:
             node = self.get_node(node_id)
             if node is None:
                 return {}
             props = {**node["properties"], **properties} if merge else dict(properties)
+            changes = ["props_json = $props"]
+            params = {"props": _json(props)}
+            for i, field in enumerate(sorted(self._projections)):
+                changes.append(f"{_PROJECTIONS[field]} = $x{i}")
+                params[f"x{i}"] = _index_value(props.get(field))
             self._query(
-                f"UPDATE VERTEX ON {_NODE} {self._ref(node_id)} "
-                "SET props_json = $props",
-                {"props": _json(props)},
+                f"UPDATE VERTEX ON {_NODE} {self._ref(node_id)} SET "
+                + ", ".join(changes),
+                params,
             )
             return {**node, "properties": props}
 
@@ -399,7 +526,7 @@ class NebulaGraphStore:
         src, dst = self._vid(start_node_id), self._vid(end_node_id)
         if set(self._get_nodes_by_id(list(dict.fromkeys((src, dst))))) != {src, dst}:
             raise ValidationError("NebulaGraph relationship endpoints must exist")
-        rank = secrets.randbits(63)
+        rank = secrets.randbits(62)
         props = _json({} if properties is None else dict(properties))
         self._query(
             f"INSERT EDGE {_EDGE}(kind, props_json) "
@@ -414,6 +541,80 @@ class NebulaGraphStore:
                 "props": {"kind": rel_type, "props_json": props},
             }
         )
+
+    def get_nodes_by_id(self, ids):
+        return self._get_nodes_by_id([self._vid(vid) for vid in ids])
+
+    def merge_relationship(self, src, dst, kind, properties, match):
+        # Reserve the upper half of nonnegative ranks for deterministic merges.
+        # Include the logical type because all managed edges share one native type.
+        identity = json.dumps([kind, match], sort_keys=True, allow_nan=False)
+        proposed_rank = (1 << 62) | (
+            int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big")
+            & ((1 << 62) - 1)
+        )
+        src, dst = self._vid(src), self._vid(dst)
+        proposed_id = _json([src, dst, proposed_rank])
+        ref = self._edge_ref(proposed_id)
+        with self._lock:
+            if set(self._get_nodes_by_id(list(dict.fromkeys((src, dst))))) != {
+                src,
+                dst,
+            }:
+                raise ValidationError("NebulaGraph relationship endpoints must exist")
+            rows = self._query(f"FETCH PROP ON {_EDGE} {ref} YIELD edge AS e")
+            if rows:
+                current = self._relationship(rows[0]["e"])
+                if current["type"] != kind or not all(
+                    k in current["properties"] and current["properties"][k] == v
+                    for k, v in match.items()
+                ):
+                    raise ProcessingError("NebulaGraph relationship identity collision")
+            else:
+                # Preserve pre-existing edges from plain creates.
+                matches = [
+                    edge
+                    for edge in self._incident([src], kind, "out")
+                    if edge["end_node_id"] == dst
+                    and all(
+                        k in edge["properties"] and edge["properties"][k] == v
+                        for k, v in match.items()
+                    )
+                ]
+                if len(matches) > 1:
+                    raise ProcessingError("Ambiguous graph relationship identity")
+                current = matches[0] if matches else None
+            if current:
+                return self.update_relationship(current["id"], {**properties, **match})
+            payload = _json({**properties, **match})
+            self._query(
+                f"INSERT EDGE {_EDGE}(kind, props_json) VALUES {ref}:($kind,$props)",
+                {"kind": kind, "props": payload},
+            )
+            return self._relationship(
+                {
+                    "src": src,
+                    "dst": dst,
+                    "rank": proposed_rank,
+                    "props": {"kind": kind, "props_json": payload},
+                }
+            )
+
+    def update_relationship(self, rel_id, properties, merge=True):
+        ref = self._edge_ref(rel_id)
+        with self._lock:
+            rows = self._query(f"FETCH PROP ON {_EDGE} {ref} YIELD edge AS e")
+            if not rows:
+                return {}
+            current = self._relationship(rows[0]["e"])
+            updated = (
+                {**current["properties"], **properties} if merge else dict(properties)
+            )
+            self._query(
+                f"UPDATE EDGE ON {_EDGE} {ref} SET props_json = $props",
+                {"props": _json(updated)},
+            )
+            return {**current, "properties": updated}
 
     def _incident(self, ids, rel_type, direction, limit=None):
         suffix = _direction(direction)
@@ -453,7 +654,7 @@ class NebulaGraphStore:
             self._relationship(row["e"]) for row in self._all_edges(rel_type, limit)
         ]
 
-    def delete_relationship(self, rel_id, **options):
+    def _edge_ref(self, rel_id):
         try:
             data = json.loads(rel_id)
             if not isinstance(data, list) or len(data) != 3:
@@ -463,7 +664,10 @@ class NebulaGraphStore:
                 raise ValueError
         except (TypeError, ValueError) as exc:
             raise ValidationError("Invalid NebulaGraph relationship ID") from exc
-        ref = f"{self._ref(src)}->{self._ref(dst)}@{rank}"
+        return f"{self._ref(src)}->{self._ref(dst)}@{rank}"
+
+    def delete_relationship(self, rel_id, **options):
+        ref = self._edge_ref(rel_id)
         with self._lock:
             if not self._query(f"FETCH PROP ON {_EDGE} {ref} YIELD edge AS e"):
                 return False
@@ -566,8 +770,90 @@ class NebulaGraphStore:
             reverse=True,
         )
 
+    def connected_components(self, labels=None, **options):
+        from .operations import GraphOperations
+
+        return GraphOperations.weak_components(self, labels, **options)
+
     def create_index(self, label, property_name, index_type="btree", **options):
-        raise NotImplementedError(
-            "NebulaGraph cannot index dynamic properties inside the adapter's JSON; "
-            "use native nGQL indexes on native schema fields"
-        )
+        """Build an equality acceleration index for a managed text field.
+
+        This explicit schema operation is intended for a maintenance window;
+        all application writers must be paused/restarted across the change.
+        """
+        if index_type not in ("btree", "equality", "range") or (
+            property_name not in _TEXT_FIELDS
+        ):
+            raise NotImplementedError(
+                "NebulaGraph portable indexes accelerate equality on managed "
+                "text fields only; use native schema for other index types"
+            )
+        if index_type == "range":
+            raise NotImplementedError("NebulaGraph projected indexes are equality-only")
+        if (
+            "index_name" in options
+            and options["index_name"] != _INDEX_NAMES[property_name]
+        ):
+            raise ValidationError(
+                "Managed NebulaGraph index names are assigned by the adapter"
+            )
+        sanitize_identifier(label, "logical label")
+        field, index = _PROJECTIONS[property_name], _INDEX_NAMES[property_name]
+        timeout = float(options.get("build_timeout", self.timeout))
+        if not 0 < timeout < float("inf"):
+            raise ValidationError("Index build timeout must be positive and finite")
+        limit = sanitize_limit(options.get("max_backfill", 100000))
+        with self._lock:
+            self._discover_projections()
+            if property_name in self._indexes:
+                return True
+            nodes = self.get_nodes(limit=limit + 1)
+            if len(nodes) > limit:
+                raise ProcessingError(
+                    "NebulaGraph index build exceeds its backfill budget"
+                )
+            deadline = monotonic() + timeout
+
+            def wait_for(operation):
+                while True:
+                    try:
+                        return operation()
+                    except ProcessingError as exc:
+                        if monotonic() >= deadline or not any(
+                            token in str(exc).lower()
+                            for token in (
+                                "not found",
+                                "unknown",
+                                "not exist",
+                                "can't find",
+                                "invalid column",
+                                "invalid prop",
+                                "not supported",
+                            )
+                        ):
+                            raise
+                        sleep(0.5)
+
+            if property_name not in self._projections:
+                self._query(f"ALTER TAG {_NODE} ADD ({field} fixed_string(64) NULL)")
+                self._projections.add(property_name)
+            # A MATCH projection may return NULL before the new column has
+            # propagated. Retry the idempotent backfill on a stale graphd schema.
+            wait_for(lambda: self._insert_nodes(nodes, [n["id"] for n in nodes]))
+            wait_for(
+                lambda: self._query(
+                    f"CREATE TAG INDEX IF NOT EXISTS {index} ON {_NODE}({field})"
+                )
+            )
+            wait_for(lambda: self._query(f"REBUILD TAG INDEX {index}"))
+            while monotonic() < deadline:
+                state = self._index_status().get(index)
+                if state == "FINISHED":
+                    self._indexes.add(property_name)
+                    return True
+                if state in {"FAILED", "STOPPED", "INVALID"}:
+                    raise ProcessingError(f"NebulaGraph index rebuild {state.lower()}")
+                sleep(0.5)
+            raise ProcessingError(
+                "NebulaGraph index rebuild did not finish before timeout"
+            )

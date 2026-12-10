@@ -80,6 +80,7 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from ..graph_store.operations import portable_operations
 from ..utils.logging import get_logger
 from ..utils.progress_tracker import get_progress_tracker
 from ..vector_store.hybrid_similarity import HybridSimilarityCalculator
@@ -2996,7 +2997,19 @@ Answer:"""
             
             # Trace paths using graph traversal
             paths = []
-            if hasattr(self.knowledge_graph, 'execute_query'):
+            ops = portable_operations(self.knowledge_graph)
+            if ops is not None:
+                from itertools import islice
+
+                root = ops.node_by_key("Decision", "decision_id", decision_id)
+                if root:
+                    paths = [
+                        {"length": len(edges), "nodes": [n["properties"] for n in nodes],
+                         "relationships": [{"type": e["type"], "properties": e["properties"]}
+                                           for e in edges]}
+                        for nodes, edges in islice(ops.follow(root, depth=3), 10)
+                    ]
+            elif hasattr(self.knowledge_graph, 'execute_query'):
                 query = """
                 MATCH path = (d:Decision {decision_id: $decision_id})-[*1..3]-(related)
                 RETURN path, length(path) as path_length

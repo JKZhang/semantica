@@ -38,6 +38,7 @@ from ..utils.exceptions import ValidationError
 from ..utils.logging import get_logger
 from ..utils.progress_tracker import get_progress_tracker
 from .config import graph_store_config
+from .dialect import canonical_dialect, select_graph_config
 from .query_sanitize import sanitize_identifier
 
 
@@ -452,6 +453,10 @@ class GraphAnalytics:
             List of component dicts, each with "component" (id) and
             "nodes" (list of node ids).
         """
+        implementation = getattr(type(self.backend), "connected_components", None)
+        if implementation is not None:
+            return implementation(self.backend, labels, **options)
+
         backend_type = type(self.backend).__name__
 
         if "Neo4j" in backend_type:
@@ -557,12 +562,17 @@ class GraphStore:
         if not self.progress_tracker.enabled:
             self.progress_tracker.enabled = True
 
-        # Determine backend
-        self.backend = (
-            backend
-            or config.get("backend")
-            or graph_store_config.get("default_backend", "neo4j")
+        from .operations import GraphOperations
+
+        dialect = config.pop("dialect", None)
+        if backend and dialect and canonical_dialect(backend) != canonical_dialect(dialect):
+            raise ValidationError("backend and dialect disagree")
+        self.backend = canonical_dialect(
+            backend or dialect or graph_store_config.get("default_backend", "neo4j")
         )
+        self.query_language = config.pop("query_language", "native")
+        if self.query_language not in ("native", "portable"):
+            raise ValidationError("query_language must be native or portable")
         self.config = config
 
         # Application-id -> backend-internal-id map for nodes added through
@@ -576,6 +586,19 @@ class GraphStore:
         self._store_backend = None
         self._manager = None
         self._initialize_store_backend()
+        self.operations = GraphOperations(self)
+
+    @classmethod
+    def from_config(cls, config, *, dialect=None):
+        """Construct from a Semantica config mapping or YAML/JSON path."""
+        from collections.abc import Mapping
+
+        if not isinstance(config, Mapping):
+            from ..core.config_manager import ConfigManager
+            config = ConfigManager().load_from_file(str(config)).to_dict()
+        settings = config.get("graph_db", config)
+        backend, options = select_graph_config(settings, override=dialect)
+        return cls(backend=backend, **options)
 
     def _initialize_store_backend(self) -> None:
         """Initialize the appropriate store backend based on backend type."""
@@ -755,6 +778,10 @@ class GraphStore:
         """Delete a relationship."""
         return self._manager.relationships.delete(rel_id, **options)
 
+    def update_relationship(self, rel_id, properties, merge=True):
+        """Update edge properties through the configured dialect."""
+        return self.operations.update_relationship(rel_id, properties, merge=merge)
+
     # Query operations
     def execute_query(
         self,
@@ -762,7 +789,14 @@ class GraphStore:
         parameters: Optional[Dict[str, Any]] = None,
         **options,
     ) -> Dict[str, Any]:
-        """Execute a native query (Cypher or nGQL, depending on the backend)."""
+        """Execute native Cypher/nGQL, or an explicit portable read query."""
+        language = options.pop("language", self.query_language)
+        if language == "portable":
+            from .portable_query import execute_portable_read
+
+            return execute_portable_read(self.operations, query, parameters or {})
+        if language != "native":
+            raise ValidationError(f"Unsupported graph query language: {language!r}")
         return self._manager.query_engine.execute(query, parameters, **options)
 
     # Analytics operations

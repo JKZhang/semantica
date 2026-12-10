@@ -74,6 +74,7 @@ Production Use Cases:
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from ..graph_store.operations import portable_operations
 from ..utils.exceptions import ValidationError
 from ..utils.helpers import classify_path_distance
 from ..utils.logging import get_logger
@@ -2232,7 +2233,16 @@ class AgentContext:
 
             try:
                 # GraphStore-backed capture path
-                if self.knowledge_graph and hasattr(self.knowledge_graph, "execute_query"):
+                ops = portable_operations(self.knowledge_graph)
+                if ops is not None:
+                    candidates = ops.find_nodes(
+                        "CrossSystemContext", {"system_name": system},
+                        order_by="created_at", descending=True, limit=2**63-1,
+                    )
+                    records = [{"c": n["properties"]} for n in candidates
+                               if n["properties"].get("context_data") is not None][:5]
+                    payload.update(status="captured", records_found=len(records), records=records)
+                elif self.knowledge_graph and hasattr(self.knowledge_graph, "execute_query"):
                     query = """
                     MATCH (c:CrossSystemContext {system_name: $system_name})
                     WHERE c.context_data IS NOT NULL

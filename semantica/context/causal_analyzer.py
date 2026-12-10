@@ -65,6 +65,7 @@ from collections import deque
 import json
 
 from ..graph_store import GraphStore
+from ..graph_store.operations import portable_operations, timestamp_key
 from ..utils.helpers import classify_path_distance
 from ..utils.logging import get_logger
 from .decision_models import Decision
@@ -117,6 +118,47 @@ class CausalChainAnalyzer:
         self.graph_store = graph_store
         self.logger = get_logger(__name__)
     
+    def _portable_chain(self, ops, decision_id, direction, depth, field,
+                        kinds=None, cutoff=None, root_only=False):
+        from .context_graph import _CAUSAL_TRAVERSAL_TYPES
+
+        root = ops.node_by_key("Decision", "decision_id", decision_id)
+        if root is None:
+            return []
+        allowed = kinds or {
+            variant for kind in _CAUSAL_TRAVERSAL_TYPES
+            for variant in (kind.upper(), kind.lower())
+        }
+        results, seen = [], set()
+        for nodes, edges in ops.follow(root, kinds=allowed, direction=direction, depth=depth):
+            target = nodes[-1]
+            if target["id"] == root["id"] or "Decision" not in target["labels"]:
+                continue
+            if cutoff and any(
+                not edge["properties"].get("recorded_at")
+                or timestamp_key(edge["properties"]["recorded_at"]) > timestamp_key(cutoff)
+                for edge in edges
+            ):
+                continue
+            if root_only and any(
+                edge["type"] in allowed and "Decision" in predecessor["labels"]
+                for predecessor, edge in ops.related(target, direction="in")
+            ):
+                continue
+            decision = self._dict_to_decision(dict(target["properties"]))
+            types = tuple(edge["properties"].get("type") for edge in edges)
+            identity = (decision.decision_id, len(edges), types if field == "precedent_depth" else ())
+            if identity in seen:
+                continue
+            seen.add(identity)
+            decision.metadata[field] = len(edges)
+            if field == "precedent_depth":
+                decision.metadata["relationship_types"] = list(types)
+            results.append(decision)
+        return sorted(results, key=lambda d: (
+            d.metadata[field], timestamp_key(d.timestamp) if d.timestamp else 0, d.decision_id,
+        ))
+
     def get_causal_chain(
         self,
         decision_id: str,
@@ -174,6 +216,13 @@ class CausalChainAnalyzer:
             if direction not in ["upstream", "downstream"]:
                 raise ValueError("Direction must be 'upstream', 'downstream' or 'both'")
             
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                return self._portable_chain(
+                    ops, decision_id, "in" if direction == "upstream" else "out",
+                    max_depth, "causal_distance",
+                )
+
             # Define relationship direction based on traversal direction.
             rel_pattern = _causal_rel_pattern(direction)
             
@@ -220,6 +269,13 @@ class CausalChainAnalyzer:
         if not (1 <= max_depth <= 100):
             raise ValueError("max_depth must be between 1 and 100")
 
+        ops = portable_operations(self.graph_store)
+        if ops is not None:
+            return self._portable_chain(
+                ops, event_id, "in" if direction == "upstream" else "out",
+                max_depth, "causal_distance", cutoff=cutoff,
+            )
+
         if hasattr(self.graph_store, "nodes") and hasattr(self.graph_store, "edges"):
             return self._trace_at_time_from_context_graph(event_id, cutoff, direction, max_depth)
 
@@ -265,6 +321,12 @@ class CausalChainAnalyzer:
             List of influenced decisions
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                return self._portable_chain(
+                    ops, decision_id, "out", max_depth, "influence_depth",
+                    kinds={"CAUSED", "INFLUENCED"}, root_only=False,
+                )
             query = f"""
             MATCH (start:Decision {{decision_id: $decision_id}})
             MATCH path = (start)-[:CAUSED|:INFLUENCED*1..{max_depth}]->(end:Decision)
@@ -309,6 +371,12 @@ class CausalChainAnalyzer:
             List of precedent decisions
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                return self._portable_chain(
+                    ops, decision_id, "out", max_depth, "precedent_depth",
+                    kinds={"PRECEDENT_FOR"}, root_only=False,
+                )
             query = f"""
             MATCH (start:Decision {{decision_id: $decision_id}})
             MATCH path = (start)-[:PRECEDENT_FOR*1..{max_depth}]->(end:Decision)
@@ -350,6 +418,26 @@ class CausalChainAnalyzer:
             List of loop dicts with decision_id, loop_path, loop_length, cycle_strength
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                loops = []
+                for root in ops.find_nodes("Decision", limit=2**63-1):
+                    values = root["properties"]
+                    for path, edges in ops.follow(
+                        root, kinds={"CAUSED", "INFLUENCED"}, direction="out",
+                        depth=max_depth,
+                    ):
+                        if len(edges) >= 2 and path[-1]["id"] == root["id"]:
+                            loops.append({
+                                "decision_id": values.get("decision_id"),
+                                "decision_scenario": values.get("scenario"),
+                                "loop_path": [{k: node["properties"].get(k) for k in (
+                                    "decision_id", "scenario", "category"
+                                )} for node in path],
+                                "loop_length": len(edges),
+                            })
+                return sorted(loops, key=lambda loop: (loop["loop_length"], loop["decision_id"]))
+
             query = f"""
             MATCH path = (d1:Decision)-[:CAUSED|:INFLUENCED*2..{max_depth}]->(d1)
             WHERE ALL(i IN range(0, length(path)-2) |
@@ -385,6 +473,19 @@ class CausalChainAnalyzer:
             Impact score (0-1)
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                influences = self.get_influenced_decisions(decision_id, max_depth=5)
+                precedents = self._portable_chain(
+                    ops, decision_id, "in", 5, "causal_distance", kinds={"PRECEDENT_FOR"}
+                )
+                return self._calculate_impact_score([{
+                    "influence_count": len(influences),
+                    "avg_influence_strength": sum(d.confidence or 0 for d in influences) / max(1, len(influences)),
+                    "precedent_count": len(precedents),
+                    "avg_precedent_strength": sum(d.confidence or 0 for d in precedents) / max(1, len(precedents)),
+                }])
+
             query = """
             MATCH (d:Decision {decision_id: $decision_id})
             OPTIONAL MATCH (d)-[:CAUSED|:INFLUENCED*1..5]->(influenced:Decision)
@@ -439,6 +540,12 @@ class CausalChainAnalyzer:
             List of root cause decisions
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                return self._portable_chain(
+                    ops, decision_id, "in", max_depth, "root_distance",
+                    kinds={"CAUSED", "INFLUENCED"}, root_only=True,
+                )
             query = f"""
             MATCH (start:Decision {{decision_id: $decision_id}})
             MATCH path = (start)<-[:CAUSED|:INFLUENCED*1..{max_depth}]-(root:Decision)
@@ -480,6 +587,22 @@ class CausalChainAnalyzer:
             community_structure
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                nodes = (
+                    [ops.node_by_key("Decision", "decision_id", value) for value in decision_ids]
+                    if decision_ids is not None else ops.find_nodes("Decision", limit=2**63-1)
+                )
+                ids = {n["id"] for n in nodes if n}
+                edges = {
+                    edge["id"] for n in nodes if n
+                    for kind in ("CAUSED", "INFLUENCED")
+                    for other, edge in ops.related(n, kind, direction="out")
+                    if other["id"] in ids
+                }
+                return {"node_count": len(ids), "edge_count": len(edges),
+                        "centrality_scores": {}, "community_structure": {}}
+
             query = """
             MATCH (d:Decision)
             OPTIONAL MATCH (d)-[r:CAUSED|INFLUENCED]->(d2:Decision)

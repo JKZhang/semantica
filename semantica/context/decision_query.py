@@ -83,6 +83,7 @@ import numpy as np
 
 from ..embeddings import EmbeddingGenerator
 from ..graph_store import GraphStore
+from ..graph_store.operations import portable_operations, timestamp_key
 from ..graph_store.query_sanitize import sanitize_identifier
 from ..utils.logging import get_logger
 from .context_graph import ContextGraph
@@ -323,6 +324,23 @@ class DecisionQuery:
         enhanced_decisions.sort(key=lambda d: d.metadata.get("similarity_score", 0), reverse=True)
         return enhanced_decisions[:limit]
     
+    def _portable_decisions(self, nodes, limit):
+        decisions = [self._dict_to_decision(dict(n["properties"])) for n in nodes]
+        decisions.sort(
+            key=lambda d: (timestamp_key(d.timestamp) if d.timestamp else float("-inf"),
+                           d.decision_id),
+            reverse=True,
+        )
+        return decisions[:limit]
+
+    def _portable_decision_root(self, ops, decision_id):
+        return ops.node_by_key("Decision", "decision_id", decision_id)
+
+    def _portable_entity_root(self, ops, entity_id):
+        return ops.node_by_key(None, "id", entity_id) or ops.node_by_key(
+            None, "entity_id", entity_id
+        )
+
     def _find_precedents_basic(
         self, scenario: str, category: Optional[str], limit: int
     ) -> List[Decision]:
@@ -332,6 +350,21 @@ class DecisionQuery:
         if self.embedding_generator:
             query_embedding = self.embedding_generator.generate(scenario)
         
+        ops = portable_operations(self.graph_store)
+        if ops is not None:
+            nodes = ops.find_nodes(
+                "Decision", {"category": category} if category else None, limit=2**63-1
+            )
+            decisions = self._portable_decisions(nodes, len(nodes))
+            if query_embedding:
+                for decision in decisions:
+                    if decision.reasoning_embedding:
+                        decision.metadata["similarity_score"] = self._cosine_similarity(
+                            query_embedding, decision.reasoning_embedding
+                        )
+                decisions.sort(key=lambda d: d.metadata.get("similarity_score", 0), reverse=True)
+            return decisions[:limit]
+
         # Native ContextGraph flow
         if type(self.graph_store) is ContextGraph:
             nodes = self.graph_store.find_nodes(node_type="Decision")
@@ -428,6 +461,14 @@ class DecisionQuery:
             List of decisions in the category
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                # Portable recorder normalizes timestamp strings to UTC.
+                return self._portable_decisions(
+                    ops.find_nodes("Decision", {"category": category},
+                                   order_by="timestamp", descending=True, limit=limit),
+                    limit,
+                )
             if type(self.graph_store) is ContextGraph:
                 nodes = self.graph_store.find_nodes("Decision")
                 decisions = []
@@ -489,6 +530,14 @@ class DecisionQuery:
             List of decisions about the entity
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                entity = self._portable_entity_root(ops, entity_id)
+                if not entity:
+                    return []
+                nodes = {n["id"]: n for n, _ in ops.related(entity, "ABOUT", "in")
+                         if "Decision" in n["labels"]}
+                return self._portable_decisions(nodes.values(), limit)
             if type(self.graph_store) is ContextGraph:
                 edges = self.graph_store.find_edges(edge_type="ABOUT")
                 decision_ids = {
@@ -565,6 +614,14 @@ class DecisionQuery:
         if end <= start:
             raise ValueError("End time must be after start time")
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                lo, hi = timestamp_key(start), timestamp_key(end)
+                nodes = ops.find_nodes("Decision", limit=2**63-1)
+                return self._portable_decisions([
+                    n for n in nodes if n["properties"].get("timestamp")
+                    and lo <= timestamp_key(n["properties"]["timestamp"]) <= hi
+                ], limit)
             if type(self.graph_store) is ContextGraph:
                 nodes = self.graph_store.find_nodes("Decision")
                 decisions = []
@@ -656,6 +713,20 @@ class DecisionQuery:
         if not (1 <= max_hops <= 10):
             raise ValueError("max_hops must be between 1 and 10")
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                start = self._portable_entity_root(ops, start_entity)
+                if not start:
+                    return []
+                found = {}
+                for node, hops in ops.reachable(start, depth=max_hops):
+                    if "Decision" in node["labels"]:
+                        decision = self._dict_to_decision(dict(node["properties"]))
+                        decision.metadata["hop_count"] = hops
+                        found[decision.decision_id] = decision
+                return sorted(found.values(), key=lambda d: (
+                    d.metadata["hop_count"], -timestamp_key(d.timestamp), d.decision_id
+                ))
             if type(self.graph_store) is ContextGraph:
                 from collections import deque
                 # Use BFS to find all Decisions within max_hops
@@ -756,6 +827,26 @@ class DecisionQuery:
             List of path information
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                root = self._portable_decision_root(ops, decision_id)
+                if not root:
+                    return []
+                paths = []
+                for nodes, edges in ops.follow(root, kinds=relationship_types, depth=5):
+                    values = {n["id"]: n["properties"] for n in nodes}
+                    paths.append({
+                        "path_length": len(edges),
+                        "nodes": [{k: n["properties"].get(k) for k in (
+                            "decision_id", "scenario", "category"
+                        )} for n in nodes],
+                        "relationships": [{
+                            "from": values[e["start_node_id"]].get("decision_id"),
+                            "to": values[e["end_node_id"]].get("decision_id"),
+                            "type": e["type"],
+                        } for e in edges],
+                    })
+                return paths
             if type(self.graph_store) is ContextGraph:
                 from collections import deque
                 
@@ -869,6 +960,21 @@ class DecisionQuery:
             if self.embedding_generator:
                 query_embedding = self.embedding_generator.generate(exception_reason)
             
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                exceptions = [
+                    self._dict_to_exception(dict(n["properties"]))
+                    for n in ops.find_nodes("Exception", limit=2**63-1)
+                ]
+                if query_embedding:
+                    for exception in exceptions:
+                        exception.metadata["similarity_score"] = self._cosine_similarity(
+                            query_embedding, self.embedding_generator.generate(exception.reason)
+                        )
+                exceptions.sort(key=lambda e: (-e.metadata.get("similarity_score", 0),
+                                               e.exception_id))
+                return exceptions[:limit]
+
             if type(self.graph_store) is ContextGraph:
                 nodes = self.graph_store.find_nodes("Exception")
                 exceptions = []
@@ -1152,6 +1258,18 @@ class DecisionQuery:
     
     def _get_decision_subgraph(self, decision_id: str, max_depth: int = 2) -> Dict[str, Any]:
         """Get subgraph around a decision for analysis."""
+        ops = portable_operations(self.graph_store)
+        if ops is not None:
+            root = self._portable_decision_root(ops, decision_id)
+            if not root:
+                return {"nodes": [], "max_depth": max_depth}
+            kinds = {"CAUSED", "INFLUENCED", "PRECEDENT_FOR"}
+            rows = [
+                {"start": root["properties"], "connected": n["properties"], "rel": [e]}
+                for n, e in ops.related(root)
+                if e["type"] in kinds and "Decision" in n["labels"]
+            ]
+            return {"nodes": rows[:50], "max_depth": max_depth}
         query = """
         MATCH (start:Decision {decision_id: $decision_id})
         MATCH path = (start)-[:CAUSED|:INFLUENCED|:PRECEDENT_FOR]-(connected:Decision)
@@ -1212,17 +1330,31 @@ class DecisionQuery:
             ORDER BY distance
             """
             
-            # Execute queries
-            downstream_results = self.graph_store.execute_query(downstream_query, {
-                "decision_id": decision_id
-            })
-            downstream_results = self._extract_records(downstream_results)
-            
-            upstream_results = self.graph_store.execute_query(upstream_query, {
-                "decision_id": decision_id
-            })
-            upstream_results = self._extract_records(upstream_results)
-            
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                root = self._portable_decision_root(ops, decision_id)
+                kinds = {"CAUSED", "INFLUENCED", "PRECEDENT_FOR"}
+
+                def related_results(direction):
+                    if not root:
+                        return []
+                    return [
+                        {"end": dict(n["properties"]), "distance": hops}
+                        for n, hops in ops.reachable(
+                            root, depth=max_depth, direction=direction, kinds=kinds
+                        ) if "Decision" in n["labels"]
+                    ]
+
+                downstream_results = related_results("out")
+                upstream_results = related_results("in")
+            else:
+                downstream_results = self._extract_records(self.graph_store.execute_query(
+                    downstream_query, {"decision_id": decision_id}
+                ))
+                upstream_results = self._extract_records(self.graph_store.execute_query(
+                    upstream_query, {"decision_id": decision_id}
+                ))
+
             # Process results
             for record in downstream_results:
                 decision_data = record.get("end", {})

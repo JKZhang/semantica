@@ -70,13 +70,14 @@ Production Use Cases:
     - Insurance: Claim decisions, underwriting processes
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 import json
 import uuid
 
 from ..embeddings import EmbeddingGenerator
 from ..graph_store import GraphStore
+from ..graph_store.operations import portable_operations, timestamp_key
 from ..provenance import ProvenanceManager
 from ..utils.logging import get_logger
 from .decision_models import (
@@ -249,6 +250,18 @@ class DecisionRecorder:
             self.logger.exception("Failed to record decision")
             raise
     
+    def _portable_node(self, label, key, value):
+        return portable_operations(self.graph_store).node_by_key(label, key, value)
+
+    def _portable_decision(self, decision_id):
+        return self._portable_node("Decision", "decision_id", decision_id)
+
+    def _portable_entity(self, entity_id):
+        ops = portable_operations(self.graph_store)
+        return ops.node_by_key(None, "id", entity_id) or ops.node_by_key(
+            None, "entity_id", entity_id
+        )
+
     def link_entities(self, decision_id: str, entities: List[str]) -> None:
         """
         Link decision to entities.
@@ -258,6 +271,14 @@ class DecisionRecorder:
             entities: List of entity IDs to link
         """
         try:
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                decision = self._portable_decision(decision_id)
+                for entity_id in entities:
+                    entity = self._portable_entity(entity_id)
+                    if decision and entity:
+                        ops.link(decision, entity, "ABOUT")
+                return
             if type(self.graph_store) is ContextGraph:
                 for entity_id in entities:
                     self.graph_store.add_node(node_id=entity_id, node_type="Entity")
@@ -314,6 +335,30 @@ class DecisionRecorder:
                     policy_version = None
 
                 if not policy_id:
+                    continue
+
+                ops = portable_operations(self.graph_store)
+                if ops is not None:
+                    decision = self._portable_decision(decision_id)
+                    where = {"policy_id": policy_id}
+                    if policy_version is not None:
+                        where["version"] = policy_version
+                    policies = ops.find_nodes("Policy", where, limit=2**63-1)
+                    policies.sort(key=lambda n: (
+                        str(n["properties"].get("updated_at") or ""),
+                        str(n["properties"].get("version") or ""),
+                    ), reverse=True)
+                    if decision and policies:
+                        policy = policies[0]
+                        version = policy["properties"].get("version")
+                        edge_props = {"policy_id": policy_id, "policy_version": version}
+                        ops.link(decision, policy, "APPLIED_POLICY", properties={
+                            k: v for k, v in edge_props.items() if v is not None
+                        })
+                        self.graph_store.update_node(
+                            decision["id"], {"applied_at": int(datetime.now().timestamp()*1000)}
+                        )
+                        applied.append({"policy_id": policy_id, "version": str(version or "")})
                     continue
 
                 # Resolve exactly one policy node:
@@ -408,6 +453,17 @@ class DecisionRecorder:
                 self.logger.info(f"Recorded exception: {exception.exception_id}")
                 return exception.exception_id
 
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                decision = self._portable_decision(decision_id)
+                policies = ops.find_nodes("Policy", {"policy_id": policy_id}, order_by="updated_at", descending=True, limit=1)
+                policy = policies[0] if policies else None
+                stored = self._portable_node("Exception", "exception_id", exception.exception_id)
+                if decision and policy and stored:
+                    ops.link(decision, stored, "GRANTED_EXCEPTION")
+                    ops.link(stored, policy, "OVERRIDDEN_POLICY")
+                return exception.exception_id
+
             # Create relationships
             query = """
             MATCH (d:Decision {decision_id: $decision_id})
@@ -445,6 +501,17 @@ class DecisionRecorder:
             for system_name, context_data in system_inputs.items():
                 # Create cross-system context node
                 context_id = str(uuid.uuid4())
+                ops = portable_operations(self.graph_store)
+                if ops is not None:
+                    decision = self._portable_decision(decision_id)
+                    context = ops.put_node("CrossSystemContext", "context_id", context_id, {
+                        "system_name": system_name,
+                        "context_data": context_data if isinstance(context_data, str) else json.dumps(context_data, default=str),
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                    })
+                    if decision:
+                        ops.link(decision, context, "CONTEXT_FROM")
+                    continue
                 query = """
                 CREATE (c:CrossSystemContext {
                     context_id: $context_id,
@@ -502,6 +569,14 @@ class DecisionRecorder:
                 # Store approval node
                 self._store_approval_node(approval)
                 
+                ops = portable_operations(self.graph_store)
+                if ops is not None:
+                    decision = self._portable_decision(decision_id)
+                    stored = self._portable_node("ApprovalChain", "approval_id", approval.approval_id)
+                    if decision and stored:
+                        ops.link(decision, stored, "APPROVED_BY")
+                    continue
+
                 # Create relationship
                 query = """
                 MATCH (d:Decision {decision_id: $decision_id})
@@ -541,6 +616,15 @@ class DecisionRecorder:
                 for precedent_id, relationship_type in zip(precedent_ids, relationship_types):
                     self.graph_store.add_edge(source_id=decision_id, target_id=precedent_id, edge_type=relationship_type)
                 self.logger.info(f"Linked {len(precedent_ids)} precedents to decision {decision_id}")
+                return
+
+            ops = portable_operations(self.graph_store)
+            if ops is not None:
+                decision = self._portable_decision(decision_id)
+                for precedent_id, relationship_type in zip(precedent_ids, relationship_types):
+                    precedent = self._portable_decision(precedent_id)
+                    if decision and precedent:
+                        ops.link(decision, precedent, "PRECEDENT_FOR", match={"type": relationship_type})
                 return
 
             for precedent_id, relationship_type in zip(precedent_ids, relationship_types):
@@ -604,6 +688,21 @@ class DecisionRecorder:
             )
             return
 
+        ops = portable_operations(self.graph_store)
+        if ops is not None:
+            fields = (
+                "category", "scenario", "reasoning", "outcome", "confidence", "timestamp",
+                "decision_maker", "reasoning_embedding", "node2vec_embedding",
+            )
+            properties = {field: metadata[field] for field in fields if metadata[field] is not None}
+            if decision.timestamp:
+                properties["timestamp"] = datetime.fromtimestamp(
+                    timestamp_key(decision.timestamp), tz=timezone.utc
+                ).isoformat()
+            properties["metadata"] = self._serialize_graph_metadata(decision.metadata)
+            ops.put_node("Decision", "decision_id", decision.decision_id, properties)
+            return
+
         query = """
         CREATE (d:Decision {
             decision_id: $decision_id,
@@ -653,6 +752,17 @@ class DecisionRecorder:
             )
             return
 
+        ops = portable_operations(self.graph_store)
+        if ops is not None:
+            fields = (
+                "decision_id", "policy_id", "reason", "approver",
+                "approval_timestamp", "justification",
+            )
+            properties = {field: metadata[field] for field in fields if metadata[field] is not None}
+            properties["metadata"] = self._serialize_graph_metadata(exception.metadata)
+            ops.put_node("Exception", "exception_id", exception.exception_id, properties)
+            return
+
         query = """
         CREATE (e:Exception {
             exception_id: $exception_id,
@@ -684,6 +794,18 @@ class DecisionRecorder:
                 approval_context = json.dumps(approval_context, default=str)
             except Exception:
                 approval_context = str(approval_context)
+
+        ops = portable_operations(self.graph_store)
+        if ops is not None:
+            ops.put_node("ApprovalChain", "approval_id", approval.approval_id, {
+                "decision_id": approval.decision_id,
+                "approver": approval.approver,
+                "approval_method": approval.approval_method,
+                "approval_context": approval_context,
+                "timestamp": approval.timestamp.isoformat(),
+                "metadata": self._serialize_graph_metadata(approval.metadata),
+            })
+            return
 
         query = """
         CREATE (a:ApprovalChain {

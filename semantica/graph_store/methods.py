@@ -62,6 +62,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from .config import graph_store_config
 from .graph_store import GraphAnalytics, GraphStore, NodeManager, QueryEngine, RelationshipManager
+from .operations import portable_operations
 from .query_sanitize import sanitize_identifier
 from .registry import method_registry
 
@@ -358,6 +359,13 @@ def update_relationship(
 
     # Default implementation - execute update query
     store = _get_store()
+    ops = portable_operations(store)
+    if ops is not None:
+        result = ops.update_relationship(rel_id, properties, merge=options.get("merge", True))
+        if not result:
+            raise ValueError(f"Relationship with ID {rel_id} not found")
+        return result
+
     safe_keys = [sanitize_identifier(k, "property key") for k in properties.keys()]
     set_parts = ", ".join(f"r.{k} = ${k}" for k in safe_keys)
     query = f"MATCH ()-[r]->() WHERE id(r) = $rel_id SET {set_parts} RETURN id(r) as id, type(r) as type, r"

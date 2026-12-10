@@ -1415,6 +1415,40 @@ class GraphBuilder:
             )
             raise
 
+    def load_from_graph_store(self, store=None, *, max_nodes=100000, max_edges=500000):
+        """Load a bounded logical graph from a connected store, regardless of dialect.
+
+        The legacy load_from_neo4j API remains available. Export is not a
+        cross-engine transaction; quiesce writers for a consistent snapshot.
+        """
+        store = store if store is not None else self.graph_store
+        if store is None:
+            raise ValueError("A connected graph store is required")
+        nodes = store.get_nodes(limit=max_nodes + 1)
+        edges = store.get_relationships(limit=max_edges + 1)
+        if len(nodes) > max_nodes or len(edges) > max_edges:
+            raise ValueError("Graph export exceeds the configured node or edge budget")
+        node_ids = {
+            n["id"]: str(n["properties"].get("id") if n["properties"].get("id") is not None
+                         else n["id"])
+            for n in nodes
+        }
+        if len(set(node_ids.values())) != len(node_ids):
+            raise ValueError("Cannot export a graph with ambiguous application node IDs")
+        return {
+            "entities": [
+                {"id": node_ids[n["id"]], "type": min(n["labels"], default="Entity"),
+                 "labels": sorted(n["labels"]), "properties": n["properties"]}
+                for n in nodes
+            ],
+            "relationships": [
+                {"source": node_ids[e["start_node_id"]], "target": node_ids[e["end_node_id"]],
+                 "type": e["type"], "properties": e["properties"]}
+                for e in edges
+            ],
+            "metadata": {"source": store.backend},
+        }
+
     def load_from_neo4j(
         self,
         uri="bolt://localhost:7687",

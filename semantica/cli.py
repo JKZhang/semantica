@@ -1208,7 +1208,7 @@ def init_cmd(cli_ctx: CLIContext, force: bool) -> None:
 
         graph_backend = click.prompt(
             "  Graph store backend",
-            type=click.Choice(["memory", "neo4j", "falkordb", "neptune"], case_sensitive=False),
+            type=click.Choice(["memory", "neo4j", "falkordb", "neptune", "nebula"], case_sensitive=False),
             default="memory",
         )
         vector_backend = click.prompt(
@@ -1408,7 +1408,7 @@ def _resolve_graph_backend(cli_ctx: CLIContext) -> str:
     different defaults — the inconsistency behind #1481.
     """
     graph_db = cli_ctx.config.to_dict().get("graph_db", {})
-    return cli_ctx.store_backend or graph_db.get(
+    return cli_ctx.store_backend or graph_db.get("dialect") or graph_db.get(
         "backend", _DEFAULT_GRAPH_BACKEND
     )
 
@@ -1625,13 +1625,11 @@ def _get_graph_store(cli_ctx: CLIContext, backend: Optional[str] = None) -> Any:
     their own ``--backend`` option.
     """
     from .graph_store import GraphStore
+    from .graph_store.dialect import select_graph_config
+
     cfg = cli_ctx.config.to_dict()
     graph_db = dict(cfg.get("graph_db", {}))
-    graph_db.pop("path", None)
-    # Pop unconditionally: `store_backend or graph_db.pop(...)` short-circuits,
-    # so an override left the configured backend in the kwargs and GraphStore
-    # received it twice.
-    configured = graph_db.pop("backend", None)
+    configured = graph_db.get("dialect") or graph_db.get("backend")
     resolved = backend or cli_ctx.store_backend or configured or _DEFAULT_GRAPH_BACKEND
     if resolved == MEMORY_GRAPH_BACKEND:
         # Reached only if a new caller forgets to route memory through
@@ -1639,9 +1637,16 @@ def _get_graph_store(cli_ctx: CLIContext, backend: Optional[str] = None) -> Any:
         raise click.ClickException(
             "The 'memory' backend is served by ContextGraph, not GraphStore — "
             "this command has not been wired for it yet. Use --store neo4j "
-            "(or falkordb/age/neptune) for a real graph database."
+            "(or falkordb/age/neptune/nebula) for a real graph database."
         )
-    return GraphStore(backend=resolved, **graph_db)
+    selected, options = select_graph_config(graph_db, override=backend or cli_ctx.store_backend)
+    store = GraphStore(backend=selected, **options)
+    if selected == "nebula":
+        store.connect()
+        context = click.get_current_context(silent=True)
+        if context is not None:
+            context.call_on_close(store.close)
+    return store
 
 
 def _load_policy_rules(path: str) -> Dict[str, Any]:
@@ -2607,6 +2612,7 @@ _INGEST_FORMATS = [
 ]
 _GRAPH_STORE_ENV_BACKEND_HINTS = {
     "GRAPH_STORE_NEO4J_URI": "neo4j",
+    "GRAPH_STORE_NEBULA_HOST": "nebula",
     "GRAPH_STORE_FALKORDB_HOST": "falkordb",
     "GRAPH_STORE_NEPTUNE_ENDPOINT": "neptune",
     "GRAPH_STORE_AGE_CONNECTION_STRING": "age",
@@ -2617,7 +2623,7 @@ def _configured_ingest_graph_backend(
     cli_ctx: CLIContext, store_override: Optional[str]
 ) -> Optional[str]:
     graph_db = dict(cli_ctx.config.to_dict().get("graph_db", {}))
-    backend = store_override or cli_ctx.store_backend or graph_db.get("backend")
+    backend = store_override or cli_ctx.store_backend or graph_db.get("dialect") or graph_db.get("backend")
     if backend:
         return str(backend)
 
@@ -2642,7 +2648,7 @@ def _configured_ingest_graph_backend(
 @click.option("--watch", is_flag=True, default=False, help="Re-ingest on file changes.")
 @click.option("--batch-size", default=500, type=int, show_default=True)
 @click.option("--store", "store_override", default=None,
-              help="Target graph backend: neo4j falkordb age neptune. "
+              help="Target graph backend: neo4j falkordb age neptune nebula. "
                    "Not yet implemented — ingest cannot persist to a graph "
                    "store, so this only determines whether the command "
                    "refuses to report false success; use --output instead.")
@@ -5271,7 +5277,7 @@ def export(
                 graph_db.pop("path", None)
                 # Pop before choosing, or an override leaves the configured
                 # backend in the mapping pushed into graph_store_config.
-                configured = graph_db.pop("backend", None)
+                configured = graph_db.get("dialect") or graph_db.get("backend")
                 backend = cli_ctx.store_backend or configured
                 previous_graph_config = graph_store_config.get_all()
                 graph_store_config.update(graph_db)
@@ -5797,13 +5803,14 @@ def store_list(cli_ctx: CLIContext, local_json: bool) -> None:
 
 
 @store.command("connect")
-@click.option("--backend", required=True, help="Backend name.")
+@click.option("--backend", default=None, help="Override the configured graph dialect.")
 @click.option("--uri", default=None, help="Connection URI.")
 @click.option("--json", "local_json", is_flag=True, default=False)
 @click.pass_obj
-def store_connect(cli_ctx: CLIContext, backend: str, uri: Optional[str], local_json: bool) -> None:
+def store_connect(cli_ctx: CLIContext, backend: Optional[str], uri: Optional[str], local_json: bool) -> None:
     """Test a backend connection."""
     cli_ctx = _require_ctx(cli_ctx)
+    backend = backend or _resolve_graph_backend(cli_ctx)
 
     def _action() -> None:
         try:
@@ -5811,18 +5818,25 @@ def store_connect(cli_ctx: CLIContext, backend: str, uri: Optional[str], local_j
             # registry, not a backend factory (#1354); build the store
             # through GraphStore, which resolves the backend by name.
             from .graph_store import GraphStore
-            cfg = dict(cli_ctx.config.to_dict().get("graph_db", {}))
-            cfg.pop("backend", None)
+            from .graph_store.dialect import select_graph_config
+            backend_name, cfg = select_graph_config(
+                cli_ctx.config.to_dict().get("graph_db", {}), override=backend
+            )
             if uri:
                 cfg["uri"] = uri
             # Instantiation only wires the backend; the probe below performs
             # the live connectivity check and raises if unreachable.
-            store_instance = GraphStore(backend=backend, **cfg)
-            for probe in ("health_check", "ping", "connect"):
-                fn = getattr(store_instance, probe, None)
-                if callable(fn):
-                    fn()
-                    break
+            store_instance = GraphStore(backend=backend_name, **cfg)
+            try:
+                for probe in ("health_check", "ping", "connect"):
+                    fn = getattr(store_instance, probe, None)
+                    if callable(fn):
+                        fn()
+                        break
+            finally:
+                close = getattr(store_instance, "close", None)
+                if callable(close):
+                    close()
             result = {"backend": backend, "connected": True}
         except ImportError as exc:
             result = {"backend": backend, "connected": False,
@@ -5841,13 +5855,14 @@ def store_connect(cli_ctx: CLIContext, backend: str, uri: Optional[str], local_j
 
 
 @store.command("stats")
-@click.option("--backend", required=True)
+@click.option("--backend", default=None, help="Override the configured graph dialect.")
 @click.option("--format", "fmt", type=click.Choice(["table", "json"]), default="table")
 @click.option("--json", "local_json", is_flag=True, default=False)
 @click.pass_obj
-def store_stats(cli_ctx: CLIContext, backend: str, fmt: str, local_json: bool) -> None:
+def store_stats(cli_ctx: CLIContext, backend: Optional[str], fmt: str, local_json: bool) -> None:
     """Show backend statistics."""
     cli_ctx = _require_ctx(cli_ctx)
+    backend = backend or _resolve_graph_backend(cli_ctx)
 
     def _action() -> None:
         # run_analytics() is the graph analytics entry point and takes an
