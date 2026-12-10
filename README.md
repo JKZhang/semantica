@@ -24,6 +24,8 @@
 
 **Polyglot Graph Storage &nbsp;·&nbsp; RDF & LPG Support &nbsp;·&nbsp; W3C Standards &nbsp;·&nbsp; Interoperable**
 
+**In this fork: [NebulaGraph 3.8 support](#neo4j-and-nebulagraph-38)**
+
 #### Built for High-Stakes, Regulated Domains
 
 [![GitHub Stars](https://img.shields.io/github/stars/semantica-agi/semantica?style=flat-square&color=FFD700&logo=github&logoColor=white&label=Stars)](https://github.com/semantica-agi/semantica) [![GitHub Forks](https://img.shields.io/github/forks/semantica-agi/semantica?style=flat-square&color=6E40C9&logo=github&logoColor=white&label=Forks)](https://github.com/semantica-agi/semantica/network/members) [![Contributors](https://img.shields.io/github/contributors/semantica-agi/semantica?style=flat-square&color=2EA043&logo=github&logoColor=white)](https://github.com/semantica-agi/semantica/graphs/contributors) [![PyPI](https://img.shields.io/pypi/v/semantica.svg?style=flat-square&color=0066CC&logo=pypi&logoColor=white)](https://pypi.org/project/semantica/) [![Total Downloads](https://static.pepy.tech/badge/semantica?style=flat-square)](https://pepy.tech/project/semantica) [![Python 3.11.5+](https://img.shields.io/badge/python-3.11.5+-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](https://opensource.org/licenses/MIT) [![CI](https://img.shields.io/github/actions/workflow/status/semantica-agi/semantica/ci.yml?style=flat-square&label=CI)](https://github.com/semantica-agi/semantica/actions) [![Install Matrix](https://img.shields.io/github/actions/workflow/status/semantica-agi/semantica/install-matrix.yml?style=flat-square&label=pip%20install)](https://github.com/semantica-agi/semantica/actions/workflows/install-matrix.yml) [![Security](https://img.shields.io/badge/security-policy%20%26%20advisories-2EA043?style=flat-square&logo=github&logoColor=white)](SECURITY.md#published-security-advisories) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/semantica-agi/semantica/badge?style=flat-square)](https://scorecard.dev/viewer/?uri=github.com/semantica-agi/semantica) [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/semantica-agi/semantica)
@@ -96,7 +98,7 @@ Decision provenance and audit trails aren't the product. They fall out of that s
 - **Knowledge Pipeline:** Multi-source ingestion, entity-aware chunking, NER/relation/event extraction, and graph construction, with semantic dedup and provenance-preserving merges built in
 - **Enterprise Data Platforms:** Native connectors for Databricks (Unity Catalog + Delta Lake), Snowflake, and SAP OData, so data already in your lakehouse or warehouse becomes graph nodes with provenance, no export/import hop
 - **Graph Analytics:** Centrality, community detection, link prediction, and shortest-path queries over the graph you just built
-- **Polyglot Graph Storage:** RDF (Oxigraph, Blazegraph, Jena, RDF4J) and Labeled Property Graphs (Neo4j, FalkorDB, AGE, Neptune), plus vector stores, all swappable without touching your code
+- **Polyglot Graph Storage:** RDF (Oxigraph, Blazegraph, Jena, RDF4J) and Labeled Property Graphs (Neo4j, NebulaGraph 3.8, FalkorDB, AGE, Neptune), plus vector stores
 - **Visualization:** Explore any graph, ontology, or timeline in an interactive browser workbench
 - **Drop-in Integrations:** Agno, CrewAI, and LangChain support, a full MCP server, a CLI, a REST API, and plugins across major editors
 
@@ -174,6 +176,49 @@ If Semantica solves a real problem for you, a star helps others find it.
 
 ---
 
+## Neo4j and NebulaGraph 3.8
+
+This fork supports Neo4j and NebulaGraph 3.8 behind the same `GraphStore` interface. Keep ontology and knowledge modeling in Semantica, and select the storage backend in configuration. Structured graph operations and a supported subset of Cypher-style reads are portable; native Cypher and nGQL remain backend-specific.
+
+Install the drivers from this fork so the checkout and backend features match:
+
+```bash
+git clone https://github.com/JKZhang/semantica.git
+cd semantica
+python -m pip install -e '.[graph-neo4j,graph-nebula]'
+```
+
+Save this as `semantica.yaml`. Set the password environment variable for the selected backend, and [create the NebulaGraph space](docs/graph_stores/nebula.md#install-and-connect) before connecting to it.
+
+```yaml
+graph_db:
+  dialect: neo4j             # change to nebula to select the other profile
+  neo4j:
+    uri: bolt://127.0.0.1:7687
+    database: neo4j
+    user: neo4j
+    password_env: NEO4J_PASSWORD
+  nebula:
+    host: 127.0.0.1
+    space: semantica
+    user: root
+    password_env: NEBULA_PASSWORD
+```
+
+```python
+from semantica.context import DecisionQuery
+from semantica.graph_store import GraphStore
+
+with GraphStore.from_config("semantica.yaml") as graph:
+    decisions = DecisionQuery(graph).find_by_category("purchasing", limit=20)
+```
+
+Switching `dialect` changes the connection without rewriting code that uses the shared API. It does not migrate existing data. Use `graph.query(..., language="portable")` for [supported Cypher-style queries](docs/graph_stores/dialects.md#portable-graph-queries).
+
+**Framework-managed transactions on NebulaGraph.** Use `graph.operations.publish_changes(...)` to group related graph writes. Semantica durably stages them as pending, publishes the whole batch to managed readers at once, and applies changes to the base graph idempotently. Pending work can resume through background retries or reconciliation with the same batch ID. The guarantee applies to Semantica-managed operations in one graph space; it is not native multi-statement ACID and does not cover raw nGQL, DDL, or external stores. See [transaction and recovery details](docs/graph_stores/dialects.md#publish-a-group-of-graph-writes).
+
+---
+
 ## Architecture
 
 Semantica is a real end-to-end pipeline, not a single library with a marketing name. Every stage below is a shipping module, independently importable:
@@ -189,7 +234,7 @@ Sources → Ingest → Parse → Normalize → Split → Extract → Conflict De
 - **Extract → Conflict Detection → Deduplication:** NER, relations, events, triplets; conflicting facts flagged and resolved before they merge
 - **Knowledge Graph:** `GraphBuilder` constructs the graph; bi-temporal facts and full graph analytics (centrality, communities, link prediction) run on top of it
 - **Ontology · Reasoning · Provenance · Decisions:** the intelligence layer sitting on the KG, with SHACL/OWL governance, Rete/Datalog/SPARQL inference, W3C PROV-O lineage, and first-class decision records
-- **Storage:** polyglot by design, with RDF triple stores (embedded Oxigraph, Blazegraph, Apache Jena, Eclipse RDF4J), Labeled Property Graphs (Neo4j, FalkorDB, Apache AGE, AWS Neptune), and vector stores, all swappable without touching your code
+- **Storage:** polyglot by design, with RDF triple stores (embedded Oxigraph, Blazegraph, Apache Jena, Eclipse RDF4J), Labeled Property Graphs (Neo4j, NebulaGraph 3.8, FalkorDB, Apache AGE, AWS Neptune), and vector stores
 - **Outputs:** export (RDF, OWL, Parquet, Cypher, JSON-LD), interactive visualization, and access via REST API, MCP server, or CLI
 
 **→ [Full Mermaid diagrams for the pipeline and the decision intelligence lifecycle](ARCHITECTURE.md)**
@@ -1166,7 +1211,7 @@ if report.valid:
 | **Provenance** | W3C PROV-O · every fact traced to source · audit log export JSON/CSV/RDF |
 | **Ontology Hub** | SHACL Studio · visual editor · cross-ontology alignments · health dashboard |
 | **Vector Store** | FAISS · Pinecone · Weaviate · Qdrant · Milvus · PgVector · hybrid + filtered search |
-| **Graph Databases (LPG)** | Neo4j · FalkorDB · Apache AGE · AWS Neptune |
+| **Graph Databases (LPG)** | Neo4j · NebulaGraph 3.8 · FalkorDB · Apache AGE · AWS Neptune |
 | **Triple Stores (RDF)** | Oxigraph (embedded) · Blazegraph · Apache Jena · Eclipse RDF4J · unified `TripletStore` interface · SPARQL query & bulk load |
 | **Enterprise Data Platforms** | Databricks (`DatabricksIngestor`: Unity Catalog + Delta Lake, PAT/OAuth M2M, table/query ingestion, catalog/schema/table/lineage introspection) · Snowflake (`SnowflakeIngestor`: warehouse/database/schema, password/key-pair/OAuth auth) · SAP (`SAPIngestor`: OData v2/v4, OAuth2/Basic auth, Business Partners/Sales Orders) |
 | **LLM Providers** | **All already supported today:** OpenAI (GPT-4o, o1, o3) · Anthropic (Claude) · Google Gemini · Mistral · Meta Llama · Groq · Cohere · Azure OpenAI · AWS Bedrock · Ollama · DeepSeek · Perplexity · Together AI · Fireworks AI · Replicate · HuggingFace · via `semantica.llms` and LiteLLM |
@@ -1174,6 +1219,17 @@ if report.valid:
 ---
 
 ## Performance
+
+### NebulaGraph 3.8 three-hop traversal
+
+| Query path | Median latency (p50) |
+| --- | ---: |
+| Semantica graph traversal | **238 ms** |
+| Native nGQL traversal | **10.93 ms** |
+
+*Measured on NebulaGraph 3.8.0 with a synthetic graph of 1 million vertices and 6.12 million edges, on one host with one storage process. Each median uses nine serial measurements after warm-up. These figures show the cost of the framework and native paths for this workload; they do not measure concurrent throughput or multi-host scaling.*
+
+### Historical Semantica benchmarks
 
 Benchmarks from v0.5.0 on a 118,000-node production graph:
 
@@ -1565,7 +1621,7 @@ pip install "semantica[llm-all]"            # All LLM provider clients
 pip install "semantica[graph-neo4j]"        # Neo4j graph store (LPG)
 pip install "semantica[graph-falkordb]"     # FalkorDB graph store (LPG)
 pip install "semantica[graph-apache-age]"   # Apache AGE graph store (LPG)
-pip install "semantica[graph-nebula]"       # NebulaGraph 3.8 graph store (LPG)
+# NebulaGraph 3.8: install the graph-nebula extra from this fork (see setup above)
 pip install "semantica[graph-amazon-neptune]" # AWS Neptune graph store (LPG)
 pip install "semantica[tripletstore-oxigraph]" # Embedded in-memory/on-disk RDF store
 # RDF triple stores (Blazegraph, Apache Jena, Eclipse RDF4J) need no extra:
@@ -1580,7 +1636,7 @@ pip install "semantica[watch]"              # Directory file watcher
 pip install "semantica[explorer]"           # Knowledge Explorer dashboard
 ```
 
-For production deployments, use Docker or Kubernetes rather than a local `pip install`. Set `SEMANTICA_API_KEY`, configure a persistent LPG graph store (Neo4j / FalkorDB / Apache AGE / AWS Neptune) and/or RDF triple store (Blazegraph / Apache Jena / Eclipse RDF4J), and point the vector store at a hosted backend (Qdrant / Pinecone). See [ARCHITECTURE.md](ARCHITECTURE.md) for the full deployment topology.
+For production deployments, use Docker or Kubernetes rather than a local `pip install`. Set `SEMANTICA_API_KEY`, configure a persistent LPG graph store (Neo4j / NebulaGraph 3.8 / FalkorDB / Apache AGE / AWS Neptune) and/or RDF triple store (Blazegraph / Apache Jena / Eclipse RDF4J), and point the vector store at a hosted backend (Qdrant / Pinecone). See [ARCHITECTURE.md](ARCHITECTURE.md) for the full deployment topology.
 
 ```bash
 # From source
