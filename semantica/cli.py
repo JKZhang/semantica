@@ -5888,6 +5888,37 @@ def store_stats(cli_ctx: CLIContext, backend: Optional[str], fmt: str, local_jso
     _run_with_error_handling(_action)
 
 
+@store.command("reconcile")
+@click.option("--batch-id", help="Retry this publication now, ignoring its backoff.")
+@click.option("--limit", default=20, type=click.IntRange(1, 200), show_default=True)
+@click.option("--json", "local_json", is_flag=True, default=False)
+@click.pass_obj
+def store_reconcile(
+    cli_ctx: CLIContext, batch_id: Optional[str], limit: int, local_json: bool
+) -> None:
+    """Recover durable pending NebulaGraph writes."""
+    cli_ctx = _require_ctx(cli_ctx)
+
+    def _action() -> None:
+        from .graph_store import GraphStore
+
+        cfg = cli_ctx.config.to_dict()
+        graph = GraphStore.from_config(cfg, dialect=cli_ctx.store_backend)
+        if graph.backend != "nebula":
+            raise click.ClickException("Pending graph publications require the Nebula dialect")
+        with graph:
+            result = graph.operations.reconcile_publications(batch_id=batch_id, limit=limit)
+        if _is_json(cli_ctx, local_json):
+            _jecho(result)
+        elif result:
+            for key, status in result.items():
+                click.echo(f"{key}: {status}")
+        else:
+            click.echo("No graph publications due")
+
+    _run_with_error_handling(_action)
+
+
 _MIGRATE_SUPPORTED_BACKENDS = {"faiss", "sqlite", "pgvector"}
 _MIGRATE_BATCH_SIZE = 500
 _PINECONE_DELETE_BATCH_SIZE = 1000

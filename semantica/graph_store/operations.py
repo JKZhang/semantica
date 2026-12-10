@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from numbers import Real
 
 from ..utils.exceptions import ProcessingError, ValidationError
+from .publication import build_manifest, publication_id
 from .query_sanitize import sanitize_limit
 
 _ALL = 2**63 - 1
@@ -61,6 +62,26 @@ class GraphOperations:
     @property
     def _driver(self):
         return self._store._store_backend
+
+    def publish_batch(self, *, nodes=(), links=(), batch_id=None):
+        """Create an append-only batch, visible only if completely published.
+
+        Reuse a batch ID only with the exact same manifest. A pending Nebula
+        batch raises GraphPublicationPending with the durable ID for recovery.
+        """
+        if not self.supports_business_operations:
+            raise NotImplementedError("Graph publications require Neo4j or NebulaGraph")
+        batch_id = publication_id(batch_id)
+        return self._driver.publish_batch(batch_id, build_manifest(nodes, links))
+
+    def reconcile_publications(self, *, batch_id=None, limit=20):
+        """Retry a pending batch or a bounded set of due Nebula publications."""
+        if self._store.backend == "nebula":
+            return self._driver.reconcile_publications(
+                publication_id(batch_id) if batch_id is not None else None,
+                limit=sanitize_limit(limit),
+            )
+        return {}
 
     def find_nodes(
         self, label=None, equals=None, *, order_by=None, descending=False, limit=100

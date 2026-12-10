@@ -635,6 +635,66 @@ class Neo4jStore:
         with self.get_session() as session:
             return [self._node_record(row) for row in session.run(query, params)]
 
+    def publish_batch(self, batch_id, manifest):
+        """Use one native transaction rather than staging records on Neo4j."""
+        from .publication import read_manifest
+
+        nodes, links = read_manifest(manifest)
+
+        def compatible(actual, desired):
+            return all(actual.get(k) == v for k, v in desired.items())
+
+        def write(tx):
+            resolved = {}
+            for node in nodes:
+                ref = node.ref
+                label = sanitize_identifier(ref.label, "label")
+                key = sanitize_identifier(ref.key, "business key")
+                props = {"id": ref.value, **node.properties, ref.key: ref.value}
+                row = tx.run(
+                    f"MERGE (n:{label} {{{key}: $value}}) ON CREATE SET n += $props "
+                    "RETURN elementId(n) AS eid, properties(n) AS props",
+                    {"value": ref.value, "props": props},
+                ).single(strict=True)
+                if not compatible(row["props"], props):
+                    raise ProcessingError("Publication cannot overwrite an existing node")
+                resolved[ref] = row["eid"]
+
+            def endpoint(ref):
+                if ref not in resolved:
+                    label = sanitize_identifier(ref.label, "label")
+                    key = sanitize_identifier(ref.key, "business key")
+                    row = tx.run(
+                        f"MATCH (n:{label} {{{key}: $value}}) RETURN elementId(n) AS eid",
+                        {"value": ref.value},
+                    ).single(strict=True)
+                    resolved[ref] = row["eid"]
+                return resolved[ref]
+
+            for link in links:
+                kind = sanitize_identifier(link.kind, "relationship type")
+                params = {
+                    "src": endpoint(link.source), "dst": endpoint(link.target),
+                    "props": {**link.properties, **link.match},
+                }
+                identity = []
+                for i, (key, value) in enumerate(link.match.items()):
+                    identity.append(f"{sanitize_identifier(key, 'relationship key')}: $k{i}")
+                    params[f"k{i}"] = value
+                pattern = " {" + ", ".join(identity) + "}" if identity else ""
+                row = tx.run(
+                    "MATCH (a), (b) WHERE elementId(a) = $src AND elementId(b) = $dst "
+                    f"MERGE (a)-[r:{kind}{pattern}]->(b) ON CREATE SET r += $props "
+                    "RETURN properties(r) AS props",
+                    params,
+                ).single(strict=True)
+                if not compatible(row["props"], params["props"]):
+                    raise ProcessingError("Publication cannot overwrite an existing relationship")
+            return batch_id
+
+        with self.get_session() as session:
+            return session.write_transaction(write)
+
     def merge_node(self, label, key, value, properties):
         tag = sanitize_identifier(label, "label")
         prop = sanitize_identifier(key, "business key")

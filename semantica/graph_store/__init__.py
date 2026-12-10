@@ -160,9 +160,14 @@ from .methods import (
 )
 from .nebula_store import NebulaGraphStore
 from .neo4j_store import Neo4jDriver, Neo4jStore, Neo4jTransaction
+from .publication import GraphPublicationPending, NewLink, NewNode, NodeRef
 from .registry import MethodRegistry, method_registry
 
 __all__ = [
+    "GraphPublicationPending",
+    "NewLink",
+    "NewNode",
+    "NodeRef",
     # Core graph store
     "GraphStore",
     "GraphManager",

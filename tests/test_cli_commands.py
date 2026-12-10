@@ -3570,7 +3570,7 @@ class TestStore:
     def test_group_help(self, runner):
         result = runner.invoke(cli_module.main, ["store", "--help"])
         _ok(result)
-        for sub in ["list", "connect", "stats", "migrate", "flush"]:
+        for sub in ["list", "connect", "stats", "reconcile", "migrate", "flush"]:
             assert sub in result.output
 
     def test_list_json_empty_config(self, runner):
@@ -3583,9 +3583,25 @@ class TestStore:
         result = runner.invoke(cli_module.main, ["store", "list"])
         _ok(result)
 
-    def test_connect_requires_backend(self, runner):
-        result = runner.invoke(cli_module.main, ["store", "connect"])
-        assert result.exit_code != 0
+    def test_connect_uses_configured_dialect_without_backend_flag(
+        self, runner, tmp_path, monkeypatch
+    ):
+        import semantica.graph_store as gs_mod
+
+        class _ConnectedStore:
+            def __init__(self, backend=None, **options):
+                assert backend == "nebula"
+                assert options["host"] == "configured.example"
+
+            def connect(self):
+                return True
+
+        config = tmp_path / "graph.yaml"
+        config.write_text("graph_db:\n  dialect: nebula\n  nebula:\n    host: configured.example\n")
+        monkeypatch.setattr(gs_mod, "GraphStore", _ConnectedStore)
+        result = runner.invoke(cli_module.main, ["--config", str(config), "store", "connect", "--json"])
+        _ok(result)
+        assert _json_output(result) == {"backend": "nebula", "connected": True}
 
     def test_connect_reports_status(self, runner):
         result = runner.invoke(cli_module.main, ["store", "connect", "--backend", "neo4j"])
@@ -4215,11 +4231,7 @@ class TestStore:
         assert result.exit_code != 0
         assert "cannot enumerate" in _flatten(result.output)
 
-    def test_stats_requires_backend(self, runner):
-        result = runner.invoke(cli_module.main, ["store", "stats"])
-        assert result.exit_code != 0
-
-    def test_stats_memory_backend_reads_the_context_graph(
+    def test_stats_default_backend_reads_the_context_graph(
         self, runner, graph_cfg, tmp_path
     ):
         # memory is the default graph backend and the one #1943 reported;
@@ -4232,7 +4244,7 @@ class TestStore:
         graph.save_to_file(tmp_path / "graph.json")
         result = runner.invoke(
             cli_module.main,
-            ["--config", graph_cfg, "store", "stats", "--backend", "memory", "--json"])
+            ["--config", graph_cfg, "store", "stats", "--json"])
         _ok(result)
         assert _json_output(result)["node_count"] == 2
 

@@ -2,18 +2,22 @@
 
 import hashlib
 import json
+import logging
 import re
 import secrets
-from collections import Counter
-from threading import RLock
-from time import monotonic, sleep
+from collections import Counter, OrderedDict
+from threading import Event, RLock, Thread, current_thread
+from time import monotonic, sleep, time
 from uuid import uuid4
 
 from ..utils.exceptions import ConfigurationError, ProcessingError, ValidationError
+from .publication import OWNER, GraphPublicationPending, read_manifest
 from .query_sanitize import sanitize_identifier, sanitize_limit
 
 _NODE = "semantica_node"
 _EDGE = "semantica_edge"
+_JOURNAL = "semantica_publication"
+_LOG = logging.getLogger(__name__)
 _DIRECTIONS = {"out": "", "in": " REVERSELY", "both": " BIDIRECT"}
 _BATCH_SIZE = 200
 _TEXT_FIELDS = {
@@ -101,6 +105,7 @@ class NebulaGraphStore:
         space="semantica",
         initialize_schema=True,
         timeout=30,
+        publication_retry_interval=5,
         **kwargs,
     ):
         self.host = host
@@ -118,6 +123,15 @@ class NebulaGraphStore:
         self._projections = set()
         self._indexes = set()
         self._lock = RLock()
+        self._retry_interval = float(publication_retry_interval)
+        if not 0 <= self._retry_interval < float("inf"):
+            raise ValidationError(
+                "Publication retry interval must be finite and nonnegative"
+            )
+        self._publication_ready = False
+        self._published = OrderedDict()
+        self._worker = None
+        self._worker_stop = None
 
     @staticmethod
     def _run(session, statement, parameters=None):
@@ -186,6 +200,7 @@ class NebulaGraphStore:
                     )
                 self._wait_for_schema()
                 self._discover_projections()
+                self._prepare_publications()
             except Exception as exc:
                 self.close()
                 if isinstance(exc, (ConfigurationError, ProcessingError)):
@@ -194,6 +209,15 @@ class NebulaGraphStore:
                     "Could not connect to the NebulaGraph space"
                 ) from exc
             self._password = password
+            if self._publication_ready and self._retry_interval:
+                self._worker_stop = Event()
+                self._worker = Thread(
+                    target=self._publication_worker,
+                    args=(self._worker_stop,),
+                    name="semantica-graph-publications",
+                    daemon=True,
+                )
+                self._worker.start()
             return True
 
     def _wait_for_schema(self):
@@ -239,6 +263,369 @@ class NebulaGraphStore:
                 else:
                     break
 
+    def _prepare_publications(self):
+        if self.initialize_schema:
+            self._query(
+                f"CREATE TAG IF NOT EXISTS {_JOURNAL} "
+                "(batch_id string NOT NULL, manifest string NOT NULL, "
+                "digest fixed_string(64) NOT NULL, published bool NOT NULL, next_retry int NOT NULL)"
+            )
+            self._query(
+                f"CREATE TAG INDEX IF NOT EXISTS sg_publication_due ON {_JOURNAL}(next_retry)"
+            )
+        else:
+            tags = {row["Name"] for row in self._query("SHOW TAGS")}
+            if _JOURNAL not in tags:
+                return
+        deadline = monotonic() + self.timeout
+        while True:
+            try:
+                self._due_publications(1)
+            except ProcessingError as exc:
+                if monotonic() >= deadline or not any(
+                    key in str(exc).lower()
+                    for key in (
+                        "not found",
+                        "not exist",
+                        "unknown tag",
+                        "no schema",
+                        "no valid index",
+                    )
+                ):
+                    raise
+                sleep(0.25)
+            else:
+                self._publication_ready = True
+                return
+
+    @staticmethod
+    def _publication_vid(batch_id):
+        return hashlib.sha256(
+            ("semantica:publication:" + batch_id).encode()
+        ).hexdigest()[:32]
+
+    def _read_publications(self, vids):
+        if not self._publication_ready:
+            raise ProcessingError("NebulaGraph publication tag is not available")
+        result = {}
+        for batch in _chunks(sorted(set(vids))):
+            refs = ",".join(self._ref(vid) for vid in batch)
+            for row in self._query(
+                f"FETCH PROP ON {_JOURNAL} {refs} YIELD "
+                f"id(vertex) AS vid, properties(vertex).published AS published"
+                # The reader does not fetch the potentially large manifests.
+            ):
+                result[row["vid"]] = row["published"]
+        return result
+
+    def _visible(self, records, published=None):
+        records = list(records)
+        owners = {r["properties"][OWNER] for r in records if OWNER in r["properties"]}
+        if published is None:
+            published = {}
+        missing = owners - published.keys()
+        if missing:
+            with self._lock:
+                for owner in missing:
+                    if owner in self._published:
+                        self._published.move_to_end(owner)
+                        published[owner] = True
+            missing -= published.keys()
+            if missing:
+                statuses = self._read_publications(missing)
+                published.update(
+                    {owner: statuses.get(owner, False) for owner in missing}
+                )
+                # Only a positive result is immutable. Never cache a pending
+                # status across calls or across connections.
+                with self._lock:
+                    for owner in missing:
+                        if published[owner]:
+                            self._published[owner] = None
+                    while len(self._published) > 4096:
+                        self._published.popitem(last=False)
+        visible = []
+        for record in records:
+            props = record["properties"]
+            if OWNER not in props:
+                visible.append(record)
+            elif published[props[OWNER]]:
+                visible.append(
+                    {
+                        **record,
+                        "properties": {
+                            key: value for key, value in props.items() if key != OWNER
+                        },
+                    }
+                )
+        return visible
+
+    def _visible_rows(self, query, params, column, convert, limit):
+        if limit is None or limit >= 2**63 - 1:
+            yield from self._visible(
+                convert(row[column]) for row in self._query(query, params)
+            )
+            return
+        offset, emitted, statuses = 0, 0, {}
+        while emitted < limit:
+            size = min(_BATCH_SIZE, max(limit - emitted, 64 if offset else 1))
+            rows = self._query(f"{query} SKIP {offset} LIMIT {size}", params)
+            for row in self._visible((convert(row[column]) for row in rows), statuses):
+                emitted += 1
+                yield row
+                if emitted == limit:
+                    return
+            if len(rows) < size:
+                break
+            offset += size
+
+    @staticmethod
+    def _merge_rank(kind, match):
+        identity = json.dumps([kind, match], sort_keys=True, allow_nan=False)
+        return (1 << 62) | (
+            int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big")
+            & ((1 << 62) - 1)
+        )
+
+    def _publication_record(self, vid):
+        rows = self._query(
+            f"FETCH PROP ON {_JOURNAL} {self._ref(vid)} YIELD "
+            "properties(vertex).batch_id AS batch_id, "
+            "properties(vertex).manifest AS manifest, "
+            "properties(vertex).digest AS digest, "
+            "properties(vertex).published AS published"
+        )
+        return rows[0] if rows else None
+
+    def _publication_endpoint(self, ref, owner):
+        from .operations import _node_vid
+
+        vid = _node_vid(ref.label, ref.key, ref.value)
+        node = self._get_nodes_by_id([vid], raw=True).get(vid)
+        if node and node["properties"].get(OWNER) == owner:
+            return node
+        matches = self.find_nodes_native(
+            ref.label, {ref.key: ref.value}, None, False, 2
+        )
+        if matches is None:
+            matches = self.get_nodes([ref.label], {ref.key: ref.value}, limit=2)
+        if len(matches) != 1:
+            raise ProcessingError(
+                f"Publication endpoint missing or ambiguous: {ref.label}.{ref.key}"
+            )
+        return matches[0]
+
+    def _stage_publication_node(self, node, owner):
+        from .operations import _node_vid
+
+        ref = node.ref
+        vid = _node_vid(ref.label, ref.key, ref.value)
+        props = {"id": ref.value, **node.properties, ref.key: ref.value}
+        current = self._get_nodes_by_id([vid], raw=True).get(vid)
+        if current is None:
+            existing = self.find_nodes_native(
+                ref.label, {ref.key: ref.value}, None, False, 2
+            )
+            if existing is None:
+                existing = self.get_nodes([ref.label], {ref.key: ref.value}, limit=2)
+            if len(existing) > 1:
+                raise ProcessingError("Ambiguous publication node identity")
+            if existing:
+                current = existing[0]
+            else:
+                self._insert_nodes(
+                    [{"labels": [ref.label], "properties": {**props, OWNER: owner}}],
+                    [vid],
+                    if_absent=True,
+                    internal=True,
+                )
+                current = self._get_nodes_by_id([vid], raw=True).get(vid)
+        if (
+            current is None
+            or ref.label not in current["labels"]
+            or any(current["properties"].get(k) != v for k, v in props.items())
+        ):
+            raise ProcessingError("Publication cannot overwrite an existing node")
+        if current["properties"].get(OWNER) != owner and not self._visible([current]):
+            raise ProcessingError("Another publication has reserved the node")
+        return current
+
+    def _stage_publication_link(self, link, source, target, owner):
+        src, dst = source["id"], target["id"]
+        rank = self._merge_rank(link.kind, link.match)
+        ref = self._edge_ref(_json([src, dst, rank]))
+        payload = {**link.properties, **link.match}
+
+        def read():
+            rows = self._query(f"FETCH PROP ON {_EDGE} {ref} YIELD edge AS e")
+            return self._relationship(rows[0]["e"]) if rows else None
+
+        current = read()
+        if current is None:
+            matches = [
+                edge
+                for edge in self._incident([src], link.kind, "out", raw=True)
+                if edge["end_node_id"] == dst
+                and all(edge["properties"].get(k) == v for k, v in link.match.items())
+            ]
+            if len(matches) > 1:
+                raise ProcessingError("Ambiguous publication link identity")
+            current = matches[0] if matches else None
+        if current is None or current["properties"].get(OWNER) == owner:
+            # Replay both storage directions, even if FETCH already found
+            # the outgoing direction after an earlier partition error.
+            self._query(
+                f"INSERT EDGE IF NOT EXISTS {_EDGE}(kind, props_json) "
+                f"VALUES {ref}:($kind,$props)",
+                {"kind": link.kind, "props": _json({**payload, OWNER: owner})},
+            )
+            current = read()
+        if (
+            current is None
+            or current["type"] != link.kind
+            or any(current["properties"].get(k) != v for k, v in payload.items())
+        ):
+            raise ProcessingError(
+                "Publication cannot overwrite an existing relationship"
+            )
+        if current["properties"].get(OWNER) != owner:
+            if not self._visible([current]):
+                raise ProcessingError(
+                    "Another publication has reserved the relationship"
+                )
+            return
+        rows = self._query(
+            f"GO FROM {self._ref(dst)} OVER {_EDGE} REVERSELY "
+            f"WHERE src(edge) == $src AND rank(edge) == $rank YIELD edge AS e",
+            {"src": src, "rank": rank},
+        )
+        if not any(self._relationship(row["e"]) == current for row in rows):
+            raise ProcessingError(
+                "Publication relationship is not readable in both directions"
+            )
+
+    def publish_batch(self, batch_id, manifest):
+        if not self._publication_ready:
+            raise ProcessingError(
+                "Initialize the NebulaGraph publication schema before writing"
+            )
+        vid = self._publication_vid(batch_id)
+        digest = hashlib.sha256(manifest.encode()).hexdigest()
+        row = self._publication_record(vid)
+        if row is None:
+            try:
+                self._query(
+                    f"INSERT VERTEX IF NOT EXISTS {_JOURNAL}"
+                    "(batch_id,manifest,digest,published,next_retry) "
+                    f"VALUES {self._ref(vid)}:($id,$plan,$digest,false,$due)",
+                    {
+                        "id": batch_id,
+                        "plan": manifest,
+                        "digest": digest,
+                        "due": int(time()) + 30,
+                    },
+                )
+                row = self._publication_record(vid)
+            except ProcessingError as exc:
+                # A transport failure can occur after the server persisted
+                # the request. Preserve the recovery ID for the caller.
+                raise GraphPublicationPending(batch_id) from exc
+        if row is None:
+            raise GraphPublicationPending(batch_id)
+        if row["batch_id"] != batch_id or row["digest"] != digest:
+            raise ValidationError("Publication ID already has a different manifest")
+        return self._resume_publication(vid, row)
+
+    def _resume_publication(self, vid, row, stop=None):
+        batch_id = row["batch_id"]
+        if row["published"]:
+            return batch_id
+        try:
+            if hashlib.sha256(row["manifest"].encode()).hexdigest() != row["digest"]:
+                raise ProcessingError(
+                    "Graph publication manifest integrity check failed"
+                )
+            nodes, links = read_manifest(row["manifest"])
+            resolved = {}
+            # Check references to existing endpoints before leaving reservations.
+            declared = {node.ref for node in nodes}
+            for ref in sorted(
+                {ref for link in links for ref in (link.source, link.target)} - declared
+            ):
+                if stop is not None and stop.is_set():
+                    return None
+                resolved[ref] = self._publication_endpoint(ref, vid)
+            for node in nodes:
+                if stop is not None and stop.is_set():
+                    return None
+                resolved[node.ref] = self._stage_publication_node(node, vid)
+            for link in links:
+                if stop is not None and stop.is_set():
+                    return None
+                self._stage_publication_link(
+                    link, resolved[link.source], resolved[link.target], vid
+                )
+            self._query(
+                f"UPDATE VERTEX ON {_JOURNAL} {self._ref(vid)} "
+                "SET published = true, next_retry = 9223372036854775807, manifest = ''"
+            )
+        except Exception as exc:
+            try:
+                if self._read_publications([vid]).get(vid):
+                    return batch_id
+                self._query(
+                    f"UPDATE VERTEX ON {_JOURNAL} {self._ref(vid)} SET next_retry = $due",
+                    {"due": int(time()) + 30},
+                )
+            except ProcessingError:
+                pass  # The durable original intent remains recoverable.
+            raise GraphPublicationPending(batch_id) from exc
+        return batch_id
+
+    def _due_publications(self, limit):
+        return self._query(
+            f"MATCH (j:{_JOURNAL}) WHERE j.{_JOURNAL}.next_retry <= $now "
+            f"AND j.{_JOURNAL}.published == false "
+            f"RETURN id(j) AS vid, j.{_JOURNAL}.next_retry AS due "
+            f"ORDER BY due, vid LIMIT {min(limit, 200)}",
+            {"now": int(time())},
+        )
+
+    def reconcile_publications(self, batch_id=None, *, limit=20, stop=None):
+        if not self._publication_ready:
+            raise ProcessingError("NebulaGraph publication schema is not available")
+        if not limit:
+            return {}
+        if batch_id is None:
+            vids = [row["vid"] for row in self._due_publications(limit)]
+        else:
+            vids = [self._publication_vid(batch_id)]
+        outcome = {}
+        for vid in vids:
+            if stop is not None and stop.is_set():
+                break
+            record = self._publication_record(vid)
+            if record is None:
+                if batch_id is not None:
+                    outcome[batch_id] = "missing"
+                continue
+            try:
+                if self._resume_publication(vid, record, stop) is not None:
+                    outcome[record["batch_id"]] = "published"
+            except GraphPublicationPending:
+                outcome[record["batch_id"]] = "pending"
+        return outcome
+
+    def _publication_worker(self, stop):
+        while not stop.wait(self._retry_interval):
+            try:
+                self.reconcile_publications(stop=stop)
+            except Exception:
+                # Transient disconnects should not kill the recovery worker.
+                _LOG.warning(
+                    "NebulaGraph publication reconciliation failed", exc_info=True
+                )
+
     def _index_status(self):
         return {
             row["Name"]: row["Index Status"]
@@ -259,6 +646,15 @@ class NebulaGraphStore:
 
     def close(self):
         with self._lock:
+            stop, worker = self._worker_stop, self._worker
+            if stop is not None:
+                stop.set()
+        if worker is not None and worker is not current_thread():
+            worker.join()
+        with self._lock:
+            self._worker_stop = self._worker = None
+            self._publication_ready = False
+            self._published.clear()
             session, self._session = self._session, None
             pool, self._pool = self._pool, None
             try:
@@ -343,21 +739,38 @@ class NebulaGraphStore:
 
     def create_keyed_node(self, labels, properties, vid, key):
         with self._lock:
-            existing = self.get_node(vid)
-            if existing is not None:
-                if labels[0] not in existing["labels"] or (
-                    existing["properties"].get(key) != properties[key]
+            raw = self._get_nodes_by_id([vid], raw=True).get(vid)
+            if raw:
+                existing = self._visible([raw])
+                if not existing:
+                    raise ProcessingError("A graph publication is reserving this node")
+                if (
+                    labels[0] not in raw["labels"]
+                    or raw["properties"].get(key) != properties[key]
                 ):
                     raise ProcessingError("NebulaGraph application key collision")
                 return self.update_node(vid, properties)
-            return self._insert_nodes(
-                [{"labels": labels, "properties": properties}], [vid]
-            )[0]
+            self._insert_nodes(
+                [{"labels": labels, "properties": properties}],
+                [vid],
+                if_absent=True,
+            )
+            saved = self._get_nodes_by_id([vid], raw=True).get(vid)
+            if saved is None or not self._visible([saved]):
+                raise ProcessingError("A graph publication is reserving this node")
+            if (
+                labels[0] not in saved["labels"]
+                or saved["properties"].get(key) != properties[key]
+            ):
+                raise ProcessingError("NebulaGraph application key collision")
+            if saved["properties"] != properties:
+                return self.update_node(vid, properties)
+            return saved
 
     def create_nodes(self, nodes, **options):
         return self._insert_nodes(nodes)
 
-    def _insert_nodes(self, nodes, vids=None):
+    def _insert_nodes(self, nodes, vids=None, *, if_absent=False, internal=False):
         prepared = []
         for index, node in enumerate(nodes):
             labels = node.get("labels", [])
@@ -365,6 +778,8 @@ class NebulaGraphStore:
             if not all(isinstance(label, str) for label in labels):
                 raise ValidationError("NebulaGraph labels must be strings")
             props = dict(node.get("properties", {}))
+            if OWNER in props and not internal:
+                raise ValidationError(f"Reserved graph property: {OWNER}")
             node_id = vids[index] if vids is not None else props.get("id")
             vid = self._vid(uuid4().hex if node_id is None else node_id)
             prepared.append((vid, _json(labels), _json(props)))
@@ -385,8 +800,23 @@ class NebulaGraphStore:
                         keys.append(key)
                 refs = ",".join(f"${key}" for key in keys)
                 values.append(f"{self._ref(vid)}:({refs})")
+            conditional = " IF NOT EXISTS" if if_absent else ""
+            if not internal and self._publication_ready:
+                # Never overwrite pending records through the legacy CRUD API.
+                pending = [
+                    n
+                    for n in self._get_nodes_by_id(
+                        [row[0] for row in batch], raw=True
+                    ).values()
+                    if OWNER in n["properties"]
+                ]
+                if len(self._visible(pending)) != len(pending):
+                    raise ProcessingError(
+                        "Cannot overwrite a pending graph publication"
+                    )
             self._query(
-                f"INSERT VERTEX {_NODE}({columns}) VALUES " + ",".join(values),
+                f"INSERT VERTEX{conditional} {_NODE}({columns}) VALUES "
+                + ",".join(values),
                 params,
             )
         return [
@@ -394,7 +824,7 @@ class NebulaGraphStore:
             for vid, labels, props in prepared
         ]
 
-    def _get_nodes_by_id(self, ids):
+    def _get_nodes_by_id(self, ids, *, raw=False):
         vertices = {}
         for batch in _chunks(ids):
             refs = ",".join(self._ref(vid) for vid in batch)
@@ -403,7 +833,9 @@ class NebulaGraphStore:
                 if vertex is not None and _NODE in vertex["tags"]:
                     node = self._node(vertex)
                     vertices[node["id"]] = node
-        return vertices
+        return (
+            vertices if raw else {n["id"]: n for n in self._visible(vertices.values())}
+        )
 
     def get_node(self, node_id, **options):
         vid = self._vid(node_id)
@@ -413,13 +845,16 @@ class NebulaGraphStore:
         limit = sanitize_limit(limit)
         if not limit:
             return []
-        query = f"MATCH (n:{_NODE}) RETURN n"
-        if not labels and not properties:
-            query += f" LIMIT {limit}"
+        query = f"MATCH (n:{_NODE}) RETURN n, id(n) AS sort_vid ORDER BY sort_vid"
         labels = [labels] if isinstance(labels, str) else labels
         matches = []
-        for row in self._query(query):
-            node = self._node(row["n"])
+        for node in self._visible_rows(
+            query,
+            {},
+            "n",
+            self._node,
+            limit if not labels and not properties else 2**63 - 1,
+        ):
             if labels and not set(labels) <= set(node["labels"]):
                 continue
             if properties and not all(
@@ -477,20 +912,29 @@ class NebulaGraphStore:
             params["order_key"] = order_by
             sort_direction = "DESC" if descending else "ASC"
             query += (
-                ", p[$order_key] AS sort_key, p[$order_key] IS NULL AS missing "
-                f"ORDER BY missing ASC, sort_key {sort_direction}"
+                ", p[$order_key] AS sort_key, p[$order_key] IS NULL AS missing, id(n) AS sort_vid "
+                f"ORDER BY missing ASC, sort_key {sort_direction}, sort_vid"
             )
-        query += f" LIMIT {sanitize_limit(limit)}"
-        return [self._node(row["n"]) for row in self._query(query, params)]
+        else:
+            query += ", id(n) AS sort_vid ORDER BY sort_vid"
+        return list(self._visible_rows(query, params, "n", self._node, limit))
 
     def update_node(self, node_id, properties, merge=True, **options):
         with self._lock:
-            node = self.get_node(node_id)
-            if node is None:
+            vid = self._vid(node_id)
+            raw = self._get_nodes_by_id([vid], raw=True).get(vid)
+            visible = self._visible([raw]) if raw is not None else []
+            if not visible:
                 return {}
+            if OWNER in properties:
+                raise ValidationError(f"Reserved graph property: {OWNER}")
+            node = visible[0]
             props = {**node["properties"], **properties} if merge else dict(properties)
             changes = ["props_json = $props"]
-            params = {"props": _json(props)}
+            stored = dict(props)
+            if OWNER in raw["properties"]:
+                stored[OWNER] = raw["properties"][OWNER]
+            params = {"props": _json(stored)}
             for i, field in enumerate(sorted(self._projections)):
                 changes.append(f"{_PROJECTIONS[field]} = $x{i}")
                 params[f"x{i}"] = _index_value(props.get(field))
@@ -505,6 +949,11 @@ class NebulaGraphStore:
         with self._lock:
             if self.get_node(node_id) is None:
                 return False
+            raw_edges = self._incident([node_id], None, "both", raw=True)
+            if len(self._visible(raw_edges)) != len(raw_edges):
+                raise ProcessingError(
+                    "Cannot delete a vertex used by a pending publication"
+                )
             if not detach and self._query(
                 f"GO FROM {self._ref(node_id)} OVER * BIDIRECT "
                 "YIELD edge AS e | LIMIT 1"
@@ -527,6 +976,8 @@ class NebulaGraphStore:
         if set(self._get_nodes_by_id(list(dict.fromkeys((src, dst))))) != {src, dst}:
             raise ValidationError("NebulaGraph relationship endpoints must exist")
         rank = secrets.randbits(62)
+        if OWNER in (properties or {}):
+            raise ValidationError(f"Reserved graph property: {OWNER}")
         props = _json({} if properties is None else dict(properties))
         self._query(
             f"INSERT EDGE {_EDGE}(kind, props_json) "
@@ -546,13 +997,9 @@ class NebulaGraphStore:
         return self._get_nodes_by_id([self._vid(vid) for vid in ids])
 
     def merge_relationship(self, src, dst, kind, properties, match):
-        # Reserve the upper half of nonnegative ranks for deterministic merges.
-        # Include the logical type because all managed edges share one native type.
-        identity = json.dumps([kind, match], sort_keys=True, allow_nan=False)
-        proposed_rank = (1 << 62) | (
-            int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big")
-            & ((1 << 62) - 1)
-        )
+        if OWNER in properties or OWNER in match:
+            raise ValidationError(f"Reserved graph property: {OWNER}")
+        proposed_rank = self._merge_rank(kind, match)
         src, dst = self._vid(src), self._vid(dst)
         proposed_id = _json([src, dst, proposed_rank])
         ref = self._edge_ref(proposed_id)
@@ -564,7 +1011,12 @@ class NebulaGraphStore:
                 raise ValidationError("NebulaGraph relationship endpoints must exist")
             rows = self._query(f"FETCH PROP ON {_EDGE} {ref} YIELD edge AS e")
             if rows:
-                current = self._relationship(rows[0]["e"])
+                visible = self._visible([self._relationship(rows[0]["e"])])
+                if not visible:
+                    raise ProcessingError(
+                        "A graph publication is reserving this relationship"
+                    )
+                current = visible[0]
                 if current["type"] != kind or not all(
                     k in current["properties"] and current["properties"][k] == v
                     for k, v in match.items()
@@ -586,19 +1038,26 @@ class NebulaGraphStore:
                 current = matches[0] if matches else None
             if current:
                 return self.update_relationship(current["id"], {**properties, **match})
-            payload = _json({**properties, **match})
+            desired = {**properties, **match}
             self._query(
-                f"INSERT EDGE {_EDGE}(kind, props_json) VALUES {ref}:($kind,$props)",
-                {"kind": kind, "props": payload},
+                f"INSERT EDGE IF NOT EXISTS {_EDGE}(kind, props_json) "
+                f"VALUES {ref}:($kind,$props)",
+                {"kind": kind, "props": _json(desired)},
             )
-            return self._relationship(
-                {
-                    "src": src,
-                    "dst": dst,
-                    "rank": proposed_rank,
-                    "props": {"kind": kind, "props_json": payload},
-                }
-            )
+            rows = self._query(f"FETCH PROP ON {_EDGE} {ref} YIELD edge AS e")
+            visible = self._visible([self._relationship(rows[0]["e"])]) if rows else []
+            if not visible:
+                raise ProcessingError(
+                    "A graph publication is reserving this relationship"
+                )
+            existing = visible[0]
+            if existing["type"] != kind or not all(
+                existing["properties"].get(k) == v for k, v in match.items()
+            ):
+                raise ProcessingError("NebulaGraph relationship identity collision")
+            if existing["properties"] != desired:
+                return self.update_relationship(existing["id"], desired)
+            return existing
 
     def update_relationship(self, rel_id, properties, merge=True):
         ref = self._edge_ref(rel_id)
@@ -606,17 +1065,26 @@ class NebulaGraphStore:
             rows = self._query(f"FETCH PROP ON {_EDGE} {ref} YIELD edge AS e")
             if not rows:
                 return {}
-            current = self._relationship(rows[0]["e"])
+            raw = self._relationship(rows[0]["e"])
+            visible = self._visible([raw])
+            if not visible:
+                return {}
+            if OWNER in properties:
+                raise ValidationError(f"Reserved graph property: {OWNER}")
+            current = visible[0]
             updated = (
                 {**current["properties"], **properties} if merge else dict(properties)
             )
+            stored = dict(updated)
+            if OWNER in raw["properties"]:
+                stored[OWNER] = raw["properties"][OWNER]
             self._query(
                 f"UPDATE EDGE ON {_EDGE} {ref} SET props_json = $props",
-                {"props": _json(updated)},
+                {"props": _json(stored)},
             )
             return {**current, "properties": updated}
 
-    def _incident(self, ids, rel_type, direction, limit=None):
+    def _incident(self, ids, rel_type, direction, limit=None, *, raw=False):
         suffix = _direction(direction)
         params = {"kind": rel_type} if rel_type is not None else {}
         where = f" WHERE {_EDGE}.kind == $kind" if params else ""
@@ -626,20 +1094,19 @@ class NebulaGraphStore:
             query = (
                 f"GO FROM {refs} OVER {_EDGE}{suffix}{where} YIELD DISTINCT edge AS e"
             )
-            if limit is not None:
-                query += f" | LIMIT {limit}"
             for row in self._query(query, params):
                 edge = self._relationship(row["e"])
                 edges[edge["id"]] = edge
-        return list(edges.values())
+        values = list(edges.values()) if raw else self._visible(edges.values())
+        return values if limit is None else values[:limit]
 
     def _all_edges(self, rel_type=None, limit=None):
         params = {"kind": rel_type} if rel_type is not None else {}
         where = " WHERE properties(e).kind == $kind" if params else ""
         query = f"MATCH ()-[e:{_EDGE}]->(){where} RETURN e"
         if limit is not None:
-            query += f" LIMIT {limit}"
-        return self._query(query, params)
+            query += ", src(e) AS sort_src, dst(e) AS sort_dst, rank(e) AS sort_rank ORDER BY sort_src, sort_dst, sort_rank"
+        return self._visible_rows(query, params, "e", self._relationship, limit)
 
     def get_relationships(
         self, node_id=None, rel_type=None, direction="both", limit=100, **options
@@ -650,9 +1117,7 @@ class NebulaGraphStore:
             return []
         if node_id is not None:
             return self._incident([node_id], rel_type, direction, limit)
-        return [
-            self._relationship(row["e"]) for row in self._all_edges(rel_type, limit)
-        ]
+        return list(self._all_edges(rel_type, limit))
 
     def _edge_ref(self, rel_id):
         try:
@@ -669,7 +1134,8 @@ class NebulaGraphStore:
     def delete_relationship(self, rel_id, **options):
         ref = self._edge_ref(rel_id)
         with self._lock:
-            if not self._query(f"FETCH PROP ON {_EDGE} {ref} YIELD edge AS e"):
+            rows = self._query(f"FETCH PROP ON {_EDGE} {ref} YIELD edge AS e")
+            if not rows or not self._visible([self._relationship(rows[0]["e"])]):
                 return False
             self._query(f"DELETE EDGE {_EDGE} {ref}")
             return True
@@ -730,23 +1196,15 @@ class NebulaGraphStore:
         }
 
     def get_stats(self):
-        vertices = self._query(
-            f"MATCH (n:{_NODE}) RETURN n.{_NODE}.labels_json AS labels"
-        )
-        edges = self._query(
-            f"MATCH ()-[e:{_EDGE}]->() RETURN properties(e).kind AS kind"
-        )
+        vertices = self.get_nodes(limit=2**63 - 1)
+        edges = list(self._all_edges())
         return {
             "node_count": len(vertices),
             "relationship_count": len(edges),
             "label_counts": dict(
-                Counter(
-                    label
-                    for node in vertices
-                    for label in set(json.loads(node["labels"]))
-                )
+                Counter(label for node in vertices for label in set(node["labels"]))
             ),
-            "relationship_type_counts": dict(Counter(edge["kind"] for edge in edges)),
+            "relationship_type_counts": dict(Counter(edge["type"] for edge in edges)),
         }
 
     def degree_centrality(
@@ -754,12 +1212,12 @@ class NebulaGraphStore:
     ):
         _direction(direction)
         counts = Counter()
-        for row in self._all_edges(rel_type):
-            edge = row["e"]
+        for edge in self._all_edges(rel_type):
+            src, dst = edge["start_node_id"], edge["end_node_id"]
             if direction != "in":
-                counts[edge["src"]] += 1
-            if direction != "out" and (direction == "in" or edge["src"] != edge["dst"]):
-                counts[edge["dst"]] += 1
+                counts[src] += 1
+            if direction != "out" and (direction == "in" or src != dst):
+                counts[dst] += 1
         nodes = self.get_nodes(labels=labels, limit=2**63 - 1)
         return sorted(
             (
@@ -807,7 +1265,10 @@ class NebulaGraphStore:
             self._discover_projections()
             if property_name in self._indexes:
                 return True
-            nodes = self.get_nodes(limit=limit + 1)
+            nodes = [
+                self._node(row["n"])
+                for row in self._query(f"MATCH (n:{_NODE}) RETURN n LIMIT {limit + 1}")
+            ]
             if len(nodes) > limit:
                 raise ProcessingError(
                     "NebulaGraph index build exceeds its backfill budget"
@@ -839,7 +1300,11 @@ class NebulaGraphStore:
                 self._projections.add(property_name)
             # A MATCH projection may return NULL before the new column has
             # propagated. Retry the idempotent backfill on a stale graphd schema.
-            wait_for(lambda: self._insert_nodes(nodes, [n["id"] for n in nodes]))
+            wait_for(
+                lambda: self._insert_nodes(
+                    nodes, [n["id"] for n in nodes], internal=True
+                )
+            )
             wait_for(
                 lambda: self._query(
                     f"CREATE TAG INDEX IF NOT EXISTS {index} ON {_NODE}({field})"

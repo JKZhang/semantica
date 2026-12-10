@@ -101,7 +101,7 @@ def graph_config(request, tmp_path):
         with pool.session_context("root", "nebula") as session:
             result = session.execute(
                 f"CREATE SPACE {space} "
-                "(partition_num=1, replica_factor=1, vid_type=FIXED_STRING(256))"
+                "(partition_num=3, replica_factor=1, vid_type=FIXED_STRING(256))"
             )
             assert result.is_succeeded(), result.error_msg()
             deadline = monotonic() + 20
@@ -353,3 +353,218 @@ def test_text_index_backfills_updates_and_survives_reopen(graph_config):
                 "Decision", {"category": lookup + "-new"}
             )
         } == {token, "none-" + token, "added-" + token}
+
+
+def test_publication_failure_does_not_expose_an_approval_chain(
+    graph_config, monkeypatch
+):
+    from semantica.graph_store import GraphPublicationPending
+    from semantica.utils.exceptions import ProcessingError
+
+    path, token = graph_config
+    config = json.loads(path.read_text())
+    config["graph_db"]["nebula"]["publication_retry_interval"] = 0
+    if config["graph_db"]["dialect"] != "nebula":
+        pytest.skip("This test exercises Nebula's durable recovery")
+    with (
+        GraphStore.from_config(config) as writer,
+        GraphStore.from_config(config) as reader,
+    ):
+        root = writer.operations.put_node(
+            "Decision", "decision_id", token, {"category": token}
+        )
+        visible = writer.operations.put_node(
+            "ApprovalChain",
+            "approval_id",
+            "earlier-" + token,
+            {"timestamp": "2000-01-01", "approver": "already visible"},
+        )
+        driver = writer._store_backend
+        stage = driver._stage_publication_link
+        count = 0
+
+        def fail_before_second_edge(*args):
+            nonlocal count
+            count += 1
+            if count == 2:
+                raise ProcessingError(
+                    "Injected failure after the first edge was stored"
+                )
+            return stage(*args)
+
+        monkeypatch.setattr(driver, "_stage_publication_link", fail_before_second_edge)
+        with pytest.raises(GraphPublicationPending) as error:
+            DecisionRecorder(writer).record_approval_chain(
+                token, ["Ada", "Lin"], ["email", "system"], ["one", "two"]
+            )
+        batch_id = error.value.batch_id
+        assert count == 2
+        # Confirm there really are staged rows, not just an early abort.
+        raw = reader.execute_query(
+            "MATCH (n:semantica_node) RETURN id(n) AS vid, "
+            "n.semantica_node.props_json AS props"
+        )["records"]
+        pending = [
+            n["vid"]
+            for n in raw
+            if json.loads(n["props"]).get("approver") in {"Ada", "Lin"}
+        ]
+        assert len(pending) == 2
+        assert reader.execute_query(
+            "MATCH ()-[e:semantica_edge]->() RETURN count(e) AS total"
+        )["records"] == [{"total": 1}]
+        assert all(reader.get_node(vid) is None for vid in pending)
+        assert not reader.get_relationships(root["id"], "APPROVED_BY")
+        assert reader.shortest_path(root["id"], pending[0]) is None
+        assert reader.get_stats()["relationship_count"] == 0
+        assert reader.operations.find_nodes(
+            "ApprovalChain", order_by="timestamp", descending=True, limit=1
+        ) == [visible]
+        assert reader.query(
+            "MATCH (d:Decision)-[r:APPROVED_BY]->(a:ApprovalChain) RETURN count(*) AS total",
+            language="portable",
+        ) == [{"total": 0}]
+
+    # New writer instance, new connection; no closure or in-memory state to replay.
+    with GraphStore.from_config(config) as reopener:
+        driver = reopener._store_backend
+        # Make the retry due now instead of waiting for the production backoff.
+        vid = driver._publication_vid(batch_id)
+        driver._query(
+            f"UPDATE VERTEX ON semantica_publication {driver._ref(vid)} SET next_retry = 0"
+        )
+    config["graph_db"]["nebula"]["publication_retry_interval"] = 0.05
+    with (
+        GraphStore.from_config(config) as worker,
+        GraphStore.from_config(path) as reader,
+    ):
+        deadline = monotonic() + 10
+        while True:
+            pairs = reader.operations.related(root, "APPROVED_BY", "out")
+            if pairs:
+                break
+            assert (
+                monotonic() < deadline
+            ), "Background publication recovery never completed"
+            sleep(0.075)
+        assert len(pairs) == 2
+        assert {n["properties"]["approver"] for n, _ in pairs} == {"Ada", "Lin"}
+        assert worker.operations.reconcile_publications(batch_id=batch_id) == {
+            batch_id: "published"
+        }
+        assert len(reader.get_relationships(root["id"], "APPROVED_BY")) == 2
+        assert reader.get_stats()["relationship_count"] == 2
+        from click.testing import CliRunner
+        from semantica.cli import main
+
+        cli = CliRunner().invoke(
+            main,
+            [
+                "--config",
+                str(path),
+                "--json",
+                "store",
+                "reconcile",
+                "--batch-id",
+                batch_id,
+            ],
+        )
+        assert cli.exit_code == 0, (cli.output, cli.exception)
+        assert json.loads(cli.stdout) == {batch_id: "published"}
+        assert reader.query(
+            "MATCH (d:Decision)-[r:APPROVED_BY]->(a:ApprovalChain) RETURN count(*) AS total",
+            language="portable",
+        ) == [{"total": 2}]
+
+
+def test_publication_retry_does_not_duplicate_nodes_or_links(graph_config):
+    from semantica.graph_store import NewLink, NewNode, NodeRef
+
+    path, token = graph_config
+    with GraphStore.from_config(path) as graph:
+        root = NodeRef("Decision", "decision_id", "pub-" + token)
+        leaf = NodeRef("Entity", "id", "leaf-" + token)
+        nodes = [
+            NewNode(root, {"fixture_id": token}),
+            NewNode(leaf, {"fixture_id": token}),
+        ]
+        links = [NewLink(root, leaf, "ABOUT")]
+        ops = graph.operations
+        assert ops.publish_batch(nodes=nodes, links=links, batch_id=token) == token
+        assert (
+            ops.publish_batch(nodes=nodes[::-1], links=links, batch_id=token) == token
+        )
+        decision = ops.node_by_key(root.label, root.key, root.value)
+        assert len(ops.related(decision, "ABOUT", "out")) == 1
+        if graph.backend == "nebula":
+            with pytest.raises(ValidationError, match="different manifest"):
+                ops.publish_batch(nodes=nodes, batch_id=token)
+        else:
+            # An error in a later operation must roll back Neo4j's earlier write.
+            second = NodeRef("Decision", "decision_id", "unpublished-" + token)
+            missing = NodeRef("Entity", "id", "missing-" + token)
+            import neo4j
+
+            with pytest.raises(neo4j.exceptions.ResultNotSingleError):
+                ops.publish_batch(
+                    nodes=[NewNode(second, {"fixture_id": token})],
+                    links=[NewLink(second, missing, "ABOUT")],
+                )
+            assert ops.node_by_key(second.label, second.key, second.value) is None
+
+
+def test_publication_manifest_validates_before_dispatch():
+    from semantica.graph_store import NewLink, NewNode, NodeRef
+
+    graph = GraphStore(dialect="nebula")
+    node = NodeRef("Decision", "decision_id", "example")
+    with pytest.raises(ValidationError, match="Duplicate node"):
+        graph.operations.publish_batch(nodes=[NewNode(node), NewNode(node)])
+    with pytest.raises(ValidationError, match="Duplicate relationship"):
+        link = NewLink(node, node, "CAUSE")
+        graph.operations.publish_batch(links=[link, link])
+    with pytest.raises(ValidationError, match="Invalid node label"):
+        graph.operations.publish_batch(
+            nodes=[NewNode(NodeRef("Not-A-Label", "key", "x"))]
+        )
+    with pytest.raises(ValidationError, match="reserved"):
+        graph.operations.publish_batch(
+            nodes=[NewNode(node, {"_semantica_publication": "x"})]
+        )
+
+
+def test_publication_recovers_a_lost_completion_acknowledgment(
+    graph_config, monkeypatch
+):
+    from semantica.graph_store import NewNode, NodeRef
+    from semantica.utils.exceptions import ProcessingError
+
+    path, token = graph_config
+    config = json.loads(path.read_text())
+    if config["graph_db"]["dialect"] != "nebula":
+        pytest.skip("This test exercises Nebula's publication marker")
+    config["graph_db"]["nebula"]["publication_retry_interval"] = 0
+    with GraphStore.from_config(config) as graph:
+        driver = graph._store_backend
+        execute = driver._query
+        lost = False
+
+        def lose_completion_ack(statement, parameters=None):
+            nonlocal lost
+            result = execute(statement, parameters)
+            if not lost and "SET published = true" in statement:
+                lost = True
+                raise ProcessingError("Injected lost completion acknowledgment")
+            return result
+
+        monkeypatch.setattr(driver, "_query", lose_completion_ack)
+        ref = NodeRef("Decision", "decision_id", "ack-" + token)
+        assert (
+            graph.operations.publish_batch(nodes=[NewNode(ref)], batch_id=token)
+            == token
+        )
+        assert lost
+        assert graph.operations.reconcile_publications(batch_id=token) == {
+            token: "published"
+        }
+        assert graph.operations.node_by_key(ref.label, ref.key, ref.value)
