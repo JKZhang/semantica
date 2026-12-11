@@ -38,9 +38,9 @@
 [![YouTube](https://img.shields.io/badge/YouTube-Watch%20Demos-FF0000?style=flat-square\&logo=youtube\&logoColor=white)](https://www.youtube.com/watch?v=QfnNZg4-dZA)
 
 
-```bash
-pip install semantica
-```
+**[Install this fork with NebulaGraph 3.8](#neo4j-and-nebulagraph-38)**
+
+`pip install semantica` installs the upstream PyPI package, not this fork.
 
 </div>
 
@@ -124,6 +124,8 @@ Semantica complements your existing stack rather than replacing it. Keep your LL
 ---
 
 ## Quick Start
+
+For the upstream package, run the command below. To try NebulaGraph, [install this fork from GitHub](#neo4j-and-nebulagraph-38) instead.
 
 ```bash
 pip install semantica
