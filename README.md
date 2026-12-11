@@ -24,7 +24,7 @@
 
 **Polyglot Graph Storage &nbsp;·&nbsp; RDF & LPG Support &nbsp;·&nbsp; W3C Standards &nbsp;·&nbsp; Interoperable**
 
-**In this fork: [NebulaGraph 3.8 support](#neo4j-and-nebulagraph-38) · [Configurable decision models](docs/decision-models.md)**
+**In this fork: [One-setting switch to aiXdecision-4B](#switch-to-aixdecision-4b) · [NebulaGraph 3.8 support](#neo4j-and-nebulagraph-38)**
 
 #### Built for High-Stakes, Regulated Domains
 
@@ -245,7 +245,7 @@ Sources → Ingest → Parse → Normalize → Split → Extract → Conflict De
 
 ## Decision Intelligence
 
-This fork also supports [configurable model judgments](docs/decision-models.md) via Jev 1.14.0 or aiXdecision-4B. Model judgments are opt-in and separate from rule enforcement and decision recording.
+This fork adds configurable decision models: **switch to a self-hosted aiXdecision-4B service with one configuration setting**. Use Semantica's ontology to define business concepts and relationships, the model to judge ambiguous evidence, and application rules to decide what action to take.
 
 Decision Intelligence turns every AI choice from an ephemeral inference into a permanent, auditable, queryable record. It answers *"what did your AI decide, why, and what happened next?"*: the question regulators and enterprise risk teams ask with increasing urgency.
 
@@ -307,6 +307,19 @@ compliant = graph.check_decision_rules({
 })
 insights  = graph.get_decision_insights()
 ```
+
+### Switch to aiXdecision-4B
+
+Start the [aiXdecision server](https://github.com/aixcoder-plugin/aiXdecision-4b) and check `/health`. Then set `decision_model.provider` in your Semantica configuration:
+
+```yaml
+decision_model:
+  provider: aixdecision
+```
+
+This uses `http://127.0.0.1:8090/v1/decisions` by default. Set `decision_model.aixdecision.endpoint` if the service runs elsewhere. Recreate the client after editing the configuration. With both backends set up, switch back to cloud-hosted Jev 1.14.0 by setting `provider: jev`, without changing the calling code.
+
+Call `judge()` for yes/no judgments, single-choice selection, or ordered scoring. Model calls are opt-in and do not change ontology definitions, run business rules, or record decisions. See the [configuration and Python examples](docs/decision-models.md#use-the-same-api-for-either-provider).
 
 ---
 
