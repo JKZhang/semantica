@@ -133,6 +133,13 @@ from .decision_methods import (
 )
 
 # Decision tracking imports
+from .decision_model_client import (
+    DecisionAnswer,
+    DecisionJudgment,
+    DecisionModelClient,
+    DecisionModelError,
+    DecisionQuestion,
+)
 from .decision_models import ApprovalChain, Decision, Policy, PolicyException, Precedent
 from .decision_models import DecisionContext as DecisionContextModel
 from .decision_query import DecisionQuery
@@ -217,6 +224,11 @@ __all__ = [
     "ErasureReceipt",
     # Decision tracking models
     "Decision",
+    "DecisionAnswer",
+    "DecisionJudgment",
+    "DecisionModelClient",
+    "DecisionModelError",
+    "DecisionQuestion",
     "DecisionContextModel",
     "Policy",
     "PolicyException",

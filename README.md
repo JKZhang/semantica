@@ -24,7 +24,7 @@
 
 **Polyglot Graph Storage &nbsp;·&nbsp; RDF & LPG Support &nbsp;·&nbsp; W3C Standards &nbsp;·&nbsp; Interoperable**
 
-**In this fork: [NebulaGraph 3.8 support](#neo4j-and-nebulagraph-38)**
+**In this fork: [NebulaGraph 3.8 support](#neo4j-and-nebulagraph-38) · [Configurable decision models](docs/decision-models.md)**
 
 #### Built for High-Stakes, Regulated Domains
 
@@ -244,6 +244,8 @@ Sources → Ingest → Parse → Normalize → Split → Extract → Conflict De
 ---
 
 ## Decision Intelligence
+
+This fork also supports [configurable model judgments](docs/decision-models.md) via Jev 1.14.0 or aiXdecision-4B. Model judgments are opt-in and separate from rule enforcement and decision recording.
 
 Decision Intelligence turns every AI choice from an ephemeral inference into a permanent, auditable, queryable record. It answers *"what did your AI decide, why, and what happened next?"*: the question regulators and enterprise risk teams ask with increasing urgency.
 

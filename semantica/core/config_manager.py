@@ -155,6 +155,7 @@ class Config:
         self.security = config_data.get(
             "security", DEFAULT_CONFIG.get("security", {})
         )
+        self.decision_model = config_data.get("decision_model", {})
         self.provenance = config_data.get("provenance", {})
         self.custom = config_data.get("custom", {})
 
@@ -345,6 +346,7 @@ class Config:
             "logging": self.logging,
             "quality": self.quality,
             "security": self.security,
+            "decision_model": self.decision_model,
             "provenance": self.provenance,
             "custom": self.custom,
         }

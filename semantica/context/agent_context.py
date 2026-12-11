@@ -71,7 +71,9 @@ Production Use Cases:
     - Legal: Case precedent analysis, decision consistency
 """
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ..graph_store.operations import portable_operations
@@ -81,6 +83,7 @@ from ..utils.logging import get_logger
 from .agent_memory import AgentMemory
 from .context_retriever import ContextRetriever, RetrievedContext
 from .entity_linker import EntityLinker
+from .decision_model_client import DecisionJudgment, DecisionModelClient, DecisionQuestion
 from .decision_models import Decision
 from .decision_recorder import DecisionRecorder, evaluate_and_enrich_decision
 from .decision_query import DecisionQuery
@@ -138,6 +141,7 @@ class AgentContext:
         vector_store_features: bool = True,
         evaluators: Optional[List[str]] = None,
         eval_config: Optional[Dict[str, Any]] = None,
+        decision_model_config: Mapping[str, Any] | str | Path | None = None,
         **kwargs,
     ):
         """
@@ -162,6 +166,8 @@ class AgentContext:
                 docstring. Omitting this leaves record_decision() unchanged.
             eval_config: Optional semantica.evals config dict, keyed by
                 evaluator name, passed through to DecisionRecorder.
+            decision_model_config: Semantica mapping or YAML/JSON path for
+                explicit judge() calls. Does not change recording or rules.
             **kwargs: Additional options passed to underlying components
 
         Raises:
@@ -182,6 +188,10 @@ class AgentContext:
         self._temporal_version_manager = kwargs.get("temporal_version_manager")
         self.evaluators = evaluators
         self.eval_config = eval_config or {}
+        self._decision_model = (
+            DecisionModelClient.from_config(decision_model_config)
+            if decision_model_config is not None else None
+        )
 
         # Store advanced feature flags
         self.config = {
@@ -1686,6 +1696,14 @@ class AgentContext:
         }
 
         return health_status
+
+    def judge(
+        self, state: str | dict[str, Any], questions: Mapping[str, DecisionQuestion]
+    ) -> DecisionJudgment:
+        """Get model evidence without recording a decision or applying a rule."""
+        if self._decision_model is None:
+            raise ValueError("configure decision_model_config before calling judge()")
+        return self._decision_model.judge(state, questions)
 
     # Decision Tracking Methods
     def record_decision(
