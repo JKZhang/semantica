@@ -62,6 +62,7 @@ def _number(value: Any, maximum: float = 1) -> float:
 
 class _Jev:
     model = "jev-1.14.0"
+    supported_models = frozenset({model, "jev-1.16.0"})
     endpoint = "https://api.typesafe.ai/v1/systemone"
     key_env = "TYPESAFE_API_KEY"
 
@@ -187,15 +188,24 @@ class DecisionModelClient:
             raise ConfigurationError("decision_model.provider must be jev or aixdecision")
         if settings.keys() - ({"provider", "timeout_seconds"} | _PROVIDERS.keys()):
             raise ConfigurationError("unknown decision_model configuration key")
+        aix_profile = settings.get("aixdecision")
+        if isinstance(aix_profile, Mapping) and "model" in aix_profile:
+            raise ConfigurationError("decision_model.aixdecision does not accept a model override")
         profile = settings.get(provider, {})
-        if not isinstance(profile, Mapping) or profile.keys() - {"endpoint", "api_key_env", "allow_private_ips"}:
-            raise ConfigurationError("invalid decision_model provider profile")
         return cls(provider, profile=profile, timeout_seconds=settings.get("timeout_seconds", 15))
 
     def __init__(self, provider: str, *, profile: Mapping[str, Any], timeout_seconds: float):
         if not isinstance(provider, str) or provider not in _PROVIDERS:
             raise ConfigurationError("decision_model.provider must be jev or aixdecision")
         adapter = _PROVIDERS[provider]
+        fields = {"endpoint", "api_key_env", "allow_private_ips"}
+        if provider == "jev":
+            fields.add("model")
+        if not isinstance(profile, Mapping) or profile.keys() - fields:
+            raise ConfigurationError("invalid decision_model provider profile")
+        model = profile.get("model", adapter.model)
+        if provider == "jev" and (not isinstance(model, str) or model not in _Jev.supported_models):
+            raise ConfigurationError("decision_model.jev.model must be jev-1.14.0 or jev-1.16.0")
         if type(timeout_seconds) not in (int, float) or not 0 < timeout_seconds <= 300:
             raise ConfigurationError("decision_model.timeout_seconds must be in (0, 300]")
         endpoint = profile.get("endpoint", adapter.endpoint)
@@ -220,7 +230,7 @@ class DecisionModelClient:
         if type(private) is not bool or (provider == "jev" and private):
             raise ConfigurationError("only aiXdecision may allow a private endpoint")
         self.provider = provider
-        self.model = adapter.model
+        self.model = model
         self._adapter = adapter
         self._endpoint = endpoint
         self._private = private

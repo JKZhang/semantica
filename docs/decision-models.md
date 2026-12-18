@@ -15,14 +15,18 @@ decision_model:
   timeout_seconds: 15
   jev:
     api_key_env: TYPESAFE_API_KEY
+    model: jev-1.16.0  # optional; omit to keep jev-1.14.0
   aixdecision:
     endpoint: http://127.0.0.1:8090/v1/decisions
 ```
 
-- **`jev`** pins Jev **1.14.0** and uses the native
+- **`jev`** accepts the exact IDs **`jev-1.14.0`** (default) and
+  **`jev-1.16.0`**, and uses the native
   [TypeSafe System One API](https://docs.typesafe.ai/api/system-one). Set
   `TYPESAFE_API_KEY` in the process environment. This adapter uses TypeSafe's
-  native schema, not an OpenAI-compatible or DefAPI gateway schema.
+  native schema, not an OpenAI-compatible or DefAPI gateway schema. Floating
+  aliases such as `jev-latest` are not accepted; the response must identify
+  the exact requested model. Test your confidence thresholds before switching.
 - **`aixdecision`** pins **aiXdecision-261115** (4B). Start the
   [official PyTorch or vLLM server](https://github.com/aixcoder-plugin/aiXdecision-4b)
   and check its `/health` endpoint before pointing Semantica at `/v1/decisions`.

@@ -102,6 +102,46 @@ def test_same_business_call_switches_using_yaml(tmp_path, monkeypatch):
     assert all(x["max_redirects"] == 0 and x["timeout"] == 3 for x in (jev, aix))
 
 
+@pytest.mark.parametrize("configured,returned", [
+    (None, "jev-1.14.0"),
+    ("jev-1.14.0", "jev-1.14.0"),
+    ("jev-1.16.0", "jev-1.16.0"),
+    ("jev-1.16.0", "jev-1.14.0"),
+])
+def test_jev_version_from_yaml(configured, returned, tmp_path, monkeypatch):
+    path = tmp_path / "semantica.yaml"
+    path.write_text("decision_model:\n  provider: jev\n"
+                    + (f"  jev:\n    model: {configured}\n" if configured else ""))
+    monkeypatch.setenv("TYPESAFE_API_KEY", "synthetic-key")
+    transport = Mock(return_value=mock_response({**JEV, "model": returned}))
+    monkeypatch.setattr(module, "request_with_ssrf_guard", transport)
+    client = DecisionModelClient.from_config(path)
+    requested = configured or "jev-1.14.0"
+    if requested == returned:
+        result = client.judge(STATE, QUESTIONS)
+        assert result.model == requested
+        assert result.answers["route"].choice == "review"
+    else:
+        with pytest.raises(DecisionModelError):
+            client.judge(STATE, QUESTIONS)
+    transport.assert_called_once()
+    assert transport.call_args.kwargs["json"] == {**module._Jev.encode(requested, STATE, QUESTIONS)}
+
+
+@pytest.mark.parametrize("model", [None, 1.16, [], "jev-latest", "jev-preview", "jev-1.15.0"])
+def test_reject_unrecognized_jev_model(model):
+    with pytest.raises(ConfigurationError, match=r"jev\.model"):
+        DecisionModelClient("jev", profile={"model": model}, timeout_seconds=3)
+
+
+@pytest.mark.parametrize("selected", ["jev", "aixdecision"])
+def test_jev_version_not_valid_for_aixdecision(selected):
+    with pytest.raises(ConfigurationError):
+        DecisionModelClient.from_config({"decision_model": {
+            "provider": selected, "aixdecision": {"model": "jev-1.16.0"},
+        }})
+
+
 def test_loopback_http_contract():
     seen = []
 
